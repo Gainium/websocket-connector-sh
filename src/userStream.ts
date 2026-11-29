@@ -872,6 +872,10 @@ class UserConnector {
   /** Rolling-window reconnect-BURST start times per `${exchange}:${id}`, for
    *  the user-stream flap detector (noteReconnect). Emit-only telemetry. */
   private streamFlaps: Map<string, number[]> = new Map()
+  /** Reconnects that have started but not yet recovered, per
+   *  `${exchange}:${id}`: the recovery-deadline timer. Only a reconnect whose
+   *  deadline passes counts toward the flap alert (spec 025). */
+  private pendingReconnects: Map<string, NodeJS.Timeout> = new Map()
   /** Sliding-window timestamps of Binance auth-rejections (-2015/-2014/-2008 /
    *  HTTP 401) per room id. A rejected key/IP/permission never recovers by
    *  reconnecting, so once enough land inside the window we circuit-break
@@ -1812,17 +1816,75 @@ class UserConnector {
    * consumer forwards it to the admin watchdog (same pipeline as the price
    * data-stall alert). Strictly emit-only: it never throws and never alters
    * stream control flow.
+   *
+   * What counts (spec 025): an SDK auto-reconnect counts only when the stream
+   * has NOT recovered within `USER_STREAM_FLAP_RECOVERY_MS` (default 60s) of
+   * the drop. `noteReconnectStart` arms that deadline on the SDK's
+   * `reconnecting`/`reconnect` event and `noteReconnectRecovered` disarms it
+   * when the stream is back. Binance drops and restores user streams in ~2s
+   * many times a day; counting those recoveries paged on healthy accounts. A
+   * forced error-threshold restart has no recovery signal and is itself the
+   * sign of a broken stream, so `noteForcedRestart` counts it directly.
    */
+  private flapSuppressed(id: string) {
+    // Don't page on reconnect churn for a room we've already flagged as
+    // auth-rejected — that's a user credential problem the circuit-breaker is
+    // handling, not a "connected but dead" stream. Suppresses from the first
+    // observed auth error, before the cooldown even arms.
+    return (
+      (this.binanceAuthErrors.get(id)?.length ?? 0) > 0 ||
+      (this.authCooldownUntil.get(id) ?? 0) > Date.now()
+    )
+  }
+
+  /** The SDK started reconnecting this room's stream: arm the recovery
+   *  deadline. A repeat while one is armed keeps the first drop's deadline. */
+  private noteReconnectStart(id: string, exchange: string) {
+    try {
+      const key = `${exchange}:${id}`
+      if (this.pendingReconnects.has(key)) {
+        return
+      }
+      const recoveryMs =
+        Number(process.env.USER_STREAM_FLAP_RECOVERY_MS) || 60 * 1000
+      const timer = setTimeout(() => {
+        this.pendingReconnects.delete(key)
+        // A room torn down while reconnecting is not a dead stream.
+        if (!(this.users ?? []).some((u) => u.id === id)) {
+          return
+        }
+        this.noteReconnect(id, exchange)
+      }, recoveryMs)
+      timer.unref?.()
+      this.pendingReconnects.set(key, timer)
+    } catch {
+      // emit-only: a counter failure must never affect the stream
+    }
+  }
+
+  /** The stream is back: a reconnect that recovers in time never counts. */
+  private noteReconnectRecovered(id: string, exchange: string) {
+    try {
+      const key = `${exchange}:${id}`
+      const timer = this.pendingReconnects.get(key)
+      if (timer) {
+        clearTimeout(timer)
+        this.pendingReconnects.delete(key)
+      }
+    } catch {
+      // emit-only
+    }
+  }
+
+  /** A forced error-threshold restart: counts toward the flap alert as is. */
+  private noteForcedRestart(id: string, exchange: string) {
+    this.noteReconnect(id, exchange)
+  }
+
+  /** Count one unrecovered reconnect / forced restart toward the alert. */
   private noteReconnect(id: string, exchange: string) {
     try {
-      // Don't page on reconnect churn for a room we've already flagged as
-      // auth-rejected — that's a user credential problem the circuit-breaker is
-      // handling, not a "connected but dead" stream. Suppresses from the first
-      // observed auth error, before the cooldown even arms.
-      if (
-        (this.binanceAuthErrors.get(id)?.length ?? 0) > 0 ||
-        (this.authCooldownUntil.get(id) ?? 0) > Date.now()
-      ) {
+      if (this.flapSuppressed(id)) {
         return
       }
       const windowMs =
@@ -2140,6 +2202,8 @@ class UserConnector {
                   `userStreamInfo${id}`,
                   `Subscribed to user ${id}`,
                 )
+                // On this path the stream is back only once resubscribed.
+                this.noteReconnectRecovered(id, api.provider)
               },
             )
 
@@ -2208,6 +2272,7 @@ class UserConnector {
           this.logger(
             `${id} ws automatically reconnecting ${data.wsKey} ${api.provider}`,
           )
+          this.noteReconnectStart(id, api.provider)
         }) // receive notification that a reconnection completed successfully (e.g use REST to check for missing data)
         client.on('reconnected', (data) => {
           this.logger(`${id} ws has reconnected ${data.wsKey}  ${api.provider}`)
@@ -2222,8 +2287,8 @@ class UserConnector {
               `userStreamInfo${id}`,
               `Subscribed to user ${id}`,
             )
+            this.noteReconnectRecovered(id, api.provider)
           }
-          this.noteReconnect(id, api.provider)
         })
         client.on('close', (data) => {
           this.logger(`${id} ws has closed ${data.wsKey} ${api.provider}`)
@@ -2461,7 +2526,7 @@ class UserConnector {
 
                 this.kucoinErrors.delete(id)
                 this.logger(`Restart due to Kucoin error ${id}`, true)
-                this.noteReconnect(id, api.provider)
+                this.noteForcedRestart(id, api.provider)
               }
             }
           }
@@ -2796,12 +2861,15 @@ class UserConnector {
               }
             }
           })
+          client.on('reconnect', () => {
+            this.noteReconnectStart(id, api.provider)
+          })
           client.on('reconnected', () => {
             this.redis?.publish(
               `userStreamInfo${id}`,
               `Subscribed to user ${id}`,
             )
-            this.noteReconnect(id, api.provider)
+            this.noteReconnectRecovered(id, api.provider)
           })
           const close = () => {
             this.closeBybitConnection(client)
@@ -3055,7 +3123,7 @@ class UserConnector {
 
                 this.okxErrors.delete(id)
                 this.logger(`restart connection ${id} ${api.provider}`)
-                this.noteReconnect(id, api.provider)
+                this.noteForcedRestart(id, api.provider)
               }
             },
           )
@@ -3146,7 +3214,7 @@ class UserConnector {
 
               this.coinbaseErrors.delete(id)
               this.logger(`restart connection ${id} ${api.provider}`)
-              this.noteReconnect(id, api.provider)
+              this.noteForcedRestart(id, api.provider)
             }
           })
 
@@ -3185,7 +3253,7 @@ class UserConnector {
 
               this.coinbaseErrors.delete(id)
               this.logger(`restart connection ${id} ${api.provider}`)
-              this.noteReconnect(id, api.provider)
+              this.noteForcedRestart(id, api.provider)
             }
           })
           client.ws.connect()
@@ -3365,12 +3433,15 @@ class UserConnector {
               }
             })
           }
+          events.on('reconnect', () => {
+            this.noteReconnectStart(id, api.provider)
+          })
           events.on('reconnected', () => {
             this.redis?.publish(
               `userStreamInfo${id}`,
               `Subscribed to user ${id}`,
             )
-            this.noteReconnect(id, api.provider)
+            this.noteReconnectRecovered(id, api.provider)
           })
           const close = () => {
             this.closeBitgetConnection(client)
@@ -3853,6 +3924,10 @@ class UserConnector {
             this.logger(`${id} Kraken ws ${event} feed=${feed} ${api.provider}`)
           })
 
+          client.on('reconnecting', () => {
+            this.noteReconnectStart(id, api.provider)
+          })
+
           client.on('reconnected', () => {
             this.logger(`${id} Kraken ws has reconnected ${api.provider}`)
             if (clearStaleKrakenAuth(client.getWsStore(), wsKey)) {
@@ -3880,7 +3955,7 @@ class UserConnector {
               `userStreamInfo${id}`,
               `Subscribed to user ${id}`,
             )
-            this.noteReconnect(id, api.provider)
+            this.noteReconnectRecovered(id, api.provider)
           })
 
           const close = () => {

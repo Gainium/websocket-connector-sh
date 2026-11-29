@@ -31,6 +31,7 @@ function makeHarness() {
       },
     },
     noteReconnect: (UserConnector.prototype as any).noteReconnect,
+    flapSuppressed: (UserConnector.prototype as any).flapSuppressed,
   }
   return { fake, published }
 }
