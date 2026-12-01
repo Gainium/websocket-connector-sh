@@ -88,6 +88,7 @@ import {
 }
 import { connectPaper } from './utils/paperTradingWS'
 import logger from './utils/logger'
+import { streamLogLine } from './utils/streamLogLine'
 import { IdMute, IdMutex } from './utils/mutex'
 import sleep from './utils/sleep'
 import {
@@ -4402,7 +4403,7 @@ class UserConnector {
         }
       }
     }
-    logger.info(`msg ${streamMsg.uniqueMessageId}`)
+    logger.info(streamLogLine(id, streamMsg))
 
     if (!this.testMode) {
       this.redis?.publish(id, JSON.stringify(streamMsg))
