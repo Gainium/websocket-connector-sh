@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.31] - 2026-12-01
+
+### Fixed
+
+- A Binance API key rejected during the user-stream subscribe no longer holds the shared Binance connection queue for the 60-second connect timeout, so other Binance spot, US, USD-M and COIN-M accounts reconnect promptly after a connector restart.
+
 ## [1.16.30] - 2026-12-01
 
 ### Changed
