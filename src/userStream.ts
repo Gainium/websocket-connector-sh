@@ -2295,6 +2295,9 @@ class UserConnector {
           this.logger(`${id} ws has closed ${data.wsKey} ${api.provider}`)
         })
 
+        // Fails the open below while it is still in flight. Set only for the
+        // duration of that open; see the auth branch of the handler below.
+        let rejectPendingOpen: ((err: Error) => void) | undefined
         // Recommended: receive error events (e.g. first reconnection failed)
         client.on('exception', async (data) => {
           let errorMsg = ''
@@ -2339,6 +2342,23 @@ class UserConnector {
             [-2015, -2014, -2008].includes(authCode) ||
             Number(wsErr?.status) === 401
           if (isAuthReject) {
+            // A subscribe Binance refuses never settles: on the WS-API path
+            // the rejection arrives here ~1-2s in, while `start()` stays
+            // pending until the 60s connect timeout below. That open holds the
+            // `openStreambinance` lane, which every Binance spot, US, USDM and
+            // COINM account shares, and the breaker needs `threshold` attempts
+            // to arm. After a restart, when the in-memory cooldowns are gone,
+            // the rejected keys queued ahead of the healthy ones and live
+            // accounts waited ~30 minutes for their user streams. Fail the
+            // pending open now, so the lane is released and the next attempt
+            // (and the breaker) proceed at once. The threshold is unchanged.
+            rejectPendingOpen?.(
+              new Error(
+                `Binance rejected the key during subscribe (${
+                  isFatalAuthReject ? authMsg : `code ${authCode || 401}`
+                })`,
+              ),
+            )
             const windowMs = Math.max(
               60_000,
               Number(process.env.USER_STREAM_AUTH_WINDOW_MS) || 10 * 60 * 1000,
@@ -2421,8 +2441,13 @@ class UserConnector {
           // after the connect timeout already won would otherwise surface as
           // an unhandled rejection. The race still sees the real rejection.
           started.catch(() => null)
+          const venueRejected = new Promise<void>((_, reject) => {
+            rejectPendingOpen = reject
+          })
+          venueRejected.catch(() => null)
           await Promise.race([
             started,
+            venueRejected,
             new Promise<void>((_, reject) => {
               connectTimer = setTimeout(() => {
                 this.logger(
@@ -2434,6 +2459,7 @@ class UserConnector {
             }),
           ]).finally(() => {
             if (connectTimer) clearTimeout(connectTimer)
+            rejectPendingOpen = undefined
           })
           opened = true
 
