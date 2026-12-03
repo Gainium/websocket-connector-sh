@@ -322,6 +322,12 @@ export interface ExecutionReport {
   feeSide?: 'base' | 'quote'
   feeBreakdown?: { asset: string; amount: string }[]
   feePaidUsd?: string
+  /**
+   * The venue's own reason for cancelling the order, verbatim (Bybit v5
+   * `cancelType`, Bitget v2 futures `cancelReason`). Absent when the venue
+   * gives none. Consumers only log it — it changes no order handling.
+   */
+  cancelReason?: string
 }
 
 export type UserDataStreamEvent =
@@ -456,6 +462,8 @@ type BitgetSpotOrder = {
     fee: string
   }[]
   enterPointSource: string
+  /** v2 futures `orders` channel only: `normal_cancel` / `stp_cancel`. */
+  cancelReason?: string
 }
 
 /** A Unified Trading Account (v3) `order` push — one shape for every category. */
@@ -4690,6 +4698,11 @@ class UserConnector {
             : category === 'inverse'
               ? { feeSide: 'base' as const }
               : {}),
+        // Why the venue cancelled it, for the consumer's log. "UNKNOWN" is
+        // Bybit's value for "no reason", so it is dropped like a blank.
+        ...(data.cancelType && data.cancelType !== 'UNKNOWN'
+          ? { cancelReason: data.cancelType }
+          : {}),
       }))
   }
 
@@ -4753,6 +4766,8 @@ class UserConnector {
         })),
         feePaid: chargeCost(primaryFeeLeg?.fee),
         feeAsset: primaryFeeLeg?.feeCoin,
+        // Why the venue cancelled it (v2 futures only), for the consumer's log.
+        ...(data.cancelReason ? { cancelReason: data.cancelReason } : {}),
       }
     })
   }
