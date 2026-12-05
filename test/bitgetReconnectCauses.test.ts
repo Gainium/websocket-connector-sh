@@ -21,6 +21,7 @@ import {
 } from '../bitget-custom/closeTally'
 import serviceLogger from '../src/utils/logger'
 import { ExchangeEnum } from '../src/utils/common'
+import * as exchangeModule from '../src/utils/exchange'
 
 // §2.1 — every unexpected close is counted and its cause is named.
 test('closes are counted per key and logged at most once a minute with their causes', () => {
@@ -170,4 +171,53 @@ test('the argument-less catch-path call still rebuilds everything', () => {
   const self = fakeConnector()
   self.bitgetRestartCb()()
   assert.equal(self.full, 1)
+})
+
+// Spec 030 §2.1–2.3 — the USDM ticker pool packs at most the venue's stable
+// channel count per socket; spot and COIN-M keep the 800 cap.
+test('every USDM ticker socket carries at most 50 topics', async () => {
+  const usdm = Array.from({ length: 914 }, (_, i) => `C${i}USDT`)
+  const spot = Array.from({ length: 1000 }, (_, i) => `S${i}USDT`)
+  const info = mock.method(
+    exchangeModule as any,
+    'default',
+    async (e: string) =>
+      e === ExchangeEnum.bitgetUsdm
+        ? usdm
+        : e === ExchangeEnum.bitget
+          ? spot
+          : [],
+  )
+  const silence = mock.method(serviceLogger, 'info', () => undefined)
+  const fake = () => {
+    const c = { topics: 0, subscribe: (t: object[]) => (c.topics += t.length) }
+    return c
+  }
+  const self: any = {
+    mainData: {},
+    base: {},
+    bitgetClient: [{ client: fake(), subs: 0, id: 0 }],
+    bitgetClientUsdm: [{ client: fake(), subs: 0, id: 0 }],
+    bitgetClientCoinm: [{ client: fake(), subs: 0, id: 0 }],
+    getBitgetClient: () => fake(),
+    subscribeBitgetInverseTickers: () => undefined,
+    bitgetRestartCb: () => () => {
+      throw new Error('init failed')
+    },
+  }
+  try {
+    await (BitgetConnector.prototype as any).initBitgetWS.call(self)
+  } finally {
+    info.mock.restore()
+    silence.mock.restore()
+  }
+  const usdmSocks = self.bitgetClientUsdm.map((c: any) => c.client.topics)
+  assert.equal(
+    usdmSocks.reduce((a: number, b: number) => a + b, 0),
+    914,
+  )
+  assert.ok(Math.max(...usdmSocks) <= 50, `USDM sockets: ${usdmSocks}`)
+  assert.equal(usdmSocks.length, Math.ceil(914 / 50))
+  const spotSocks = self.bitgetClient.map((c: any) => c.client.topics)
+  assert.deepEqual(spotSocks, [800, 200])
 })

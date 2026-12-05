@@ -78,13 +78,22 @@ export const maxSubs = 800
 export function pickBitgetClient<T extends { subs: number }>(
   pool: T[],
   n: number,
+  cap = maxSubs,
 ): T | undefined {
   return pool
-    .filter((c) => c.subs + n <= maxSubs)
+    .filter((c) => c.subs + n <= cap)
     .sort((a, b) => b.subs - a.subs)[0]
 }
 
 const chunkSize = 200
+
+/**
+ * Topics per USDT/USDC-futures ticker socket. These tickers push several times a
+ * second each. The venue resets a v2 public socket carrying hundreds of them
+ * (close 1006, every ~30 s), and recommends fewer than 50 channels per
+ * connection. Chunks are this size too, so a chunk always fits a fresh socket.
+ */
+export const usdmTickerMaxSubs = 50
 
 /**
  * A socket that delivered no market data this long after it (re)opened, while
@@ -827,7 +836,7 @@ class BitgetConnector extends CommonConnector {
       }
       i = 0
       let chunks = marketsUsdm.reduce((acc, curr, i) => {
-        const index = Math.floor(i / chunkSize)
+        const index = Math.floor(i / usdmTickerMaxSubs)
         if (!acc[index]) {
           acc[index] = []
         }
@@ -845,7 +854,11 @@ class BitgetConnector extends CommonConnector {
         return acc
       }, [] as WsTopicSubscribeEventArgsV2[][])
       for (const chunk of chunks) {
-        const cl = pickBitgetClient(this.bitgetClientUsdm, chunk.length)
+        const cl = pickBitgetClient(
+          this.bitgetClientUsdm,
+          chunk.length,
+          usdmTickerMaxSubs,
+        )
         if (cl) {
           cl.client.subscribe(chunk)
           cl.subs += chunk.length
