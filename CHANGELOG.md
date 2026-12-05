@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.35] - 2026-12-05
+
+### Fixed
+
+- Bitget USDT/USDC-futures ticker sockets now carry at most 50 symbols each, as the venue recommends. A single socket carrying hundreds of fast-updating futures tickers was being reset by the venue every half-minute, leaving those prices stale during each reconnect
+
 ## [1.16.34] - 2026-12-05
 
 ### Fixed
