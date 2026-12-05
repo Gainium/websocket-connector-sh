@@ -12,6 +12,13 @@ import WsStore from 'bitget-api/lib/util/WsStore'
 import { WsConnectionStateEnum } from 'bitget-api/lib/util/WsStore.types'
 import sleep from '../src/utils/sleep'
 import { IdMutex } from '../src/utils/mutex'
+import serviceLogger from '../src/utils/logger'
+import {
+  CloseTally,
+  closeCause,
+  newCloseTally,
+  recordClose,
+} from './closeTally'
 
 /**
  * Bitget allows 240 subscribe requests per hour on each connection, so
@@ -98,6 +105,19 @@ export abstract class BaseWebsocketClient<
   /** Time the socket last opened or reopened. */
   public lastOpenAt = 0
 
+  /**
+   * Names this client in the drop log (e.g. `BITGET ticker`). The library
+   * logger is muted in the price service, so drops are logged through the
+   * service logger instead, rate-limited per wsKey.
+   */
+  public logLabel = 'bitget'
+
+  /** Drop counts per wsKey, see closeTally.ts. */
+  private closeTallies: Map<TWSKey, CloseTally> = new Map()
+
+  /** Keys whose socket we terminated ourselves for a missing pong. */
+  private pongTimedOut: Set<TWSKey> = new Set()
+
   protected logger: typeof DefaultLogger
 
   protected options: WebsocketClientOptions
@@ -112,7 +132,9 @@ export abstract class BaseWebsocketClient<
     this.wsStore = new WsStore(this.logger)
 
     this.options = {
-      pongTimeout: 1000,
+      // Any frame clears the pong timer. 1 s was shorter than an event-loop
+      // stall on a busy price process, which dropped healthy sockets.
+      pongTimeout: 10000,
       pingInterval: 10000,
       reconnectTimeout: 500,
       recvWindow: 0,
@@ -373,6 +395,7 @@ export abstract class BaseWebsocketClient<
         ...LOGGER_CATEGORY,
         wsKey,
       })
+      this.pongTimedOut.add(wsKey)
       this.getWs(wsKey)?.terminate()
       delete this.wsStore.get(wsKey, true).activePongTimer
     }, this.options.pongTimeout)
@@ -550,6 +573,7 @@ export abstract class BaseWebsocketClient<
     this.wsGeneration.set(wsKey, (this.wsGeneration.get(wsKey) ?? 0) + 1)
     this.subscribesSent.set(wsKey, 0)
     this.lastOpenAt = Date.now()
+    this.pongTimedOut.delete(wsKey)
     if (
       this.wsStore.isConnectionState(wsKey, WsConnectionStateEnum.CONNECTING)
     ) {
@@ -676,14 +700,40 @@ export abstract class BaseWebsocketClient<
       wsKey,
     })
 
+    const pongTimedOut = this.pongTimedOut.delete(wsKey)
     if (
       this.wsStore.getConnectionState(wsKey) !== WsConnectionStateEnum.CLOSING
     ) {
+      this.logUnexpectedClose(wsKey, event, pongTimedOut)
       this.reconnectWithDelay(wsKey, this.options.reconnectTimeout!)
       this.emit('reconnect', { wsKey, event })
     } else {
       this.setWsState(wsKey, WsConnectionStateEnum.INITIAL)
       this.emit('close', { wsKey, event })
+    }
+  }
+
+  /** One rate-limited INFO line per wsKey with the close cause and count. */
+  private logUnexpectedClose(
+    wsKey: TWSKey,
+    event: unknown,
+    pongTimedOut: boolean,
+  ) {
+    let tally = this.closeTallies.get(wsKey)
+    if (!tally) {
+      tally = newCloseTally()
+      this.closeTallies.set(wsKey, tally)
+    }
+    const line = recordClose(
+      tally,
+      closeCause(
+        event as { code?: number; reason?: unknown } | undefined,
+        pongTimedOut,
+      ),
+      Date.now(),
+    )
+    if (line) {
+      serviceLogger.info(`${this.logLabel} ${wsKey} ${line}`)
     }
   }
 
