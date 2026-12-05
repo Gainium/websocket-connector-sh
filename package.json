@@ -1,6 +1,6 @@
 {
   "name": "@gainium/websocket-connector",
-  "version": "1.16.32",
+  "version": "1.16.33",
   "description": "Websocket connector",
   "author": "Maksym Shamko",
   "private": true,
