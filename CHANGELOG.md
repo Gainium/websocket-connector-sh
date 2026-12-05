@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.34] - 2026-12-05
+
+### Fixed
+
+- Bitget public sockets now log why they closed (close code and reason, or a missed pong) and how often, rate-limited per socket
+- Bitget sockets wait 10 s for a pong instead of 1 s, so a brief stall no longer drops a healthy connection
+- Bitget sockets are packed to at most 800 topics each
+- A venue error on one Bitget socket now rebuilds only that socket instead of every Bitget stream
+
 ## [1.16.33] - 2026-12-05
 
 ### Fixed
