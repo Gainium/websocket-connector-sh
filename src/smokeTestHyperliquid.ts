@@ -18,6 +18,7 @@
 import * as hl from '@nktkas/hyperliquid'
 import HyperliquidConnector from './price/hyperliquid'
 import { ExchangeEnum } from './utils/common'
+import HyperliquidSymbolMap from './utils/hyperliquidSymbols'
 import { createClient } from 'redis'
 
 const DURATION_S = Number(process.argv[2] ?? 60)
@@ -28,8 +29,10 @@ const MAX_SUBS = Number(process.argv[3] ?? 28)
 // the WS, then verifies data resumes after the connector re-subscribes.
 const RECONNECT_TEST = process.argv[4] === '--reconnect'
 // Pass --spot-name as 4th arg to test spot coin name formats.
-// Subscribes to PUMP-USDC (display name) and @20 (API format) to confirm
-// which one works and which one kills the connection.
+// Subscribes to a liquid spot pair by wire code (e.g. @107) and by display
+// pair (HYPE-USDC). Since the pairs mapping change the connector accepts only
+// display pairs and translates them to wire codes itself, so the wire code is
+// expected to be skipped and the display pair to work.
 const SPOT_NAME_TEST = process.argv[4] === '--spot-name'
 
 const INTERVALS: string[] = [
@@ -74,9 +77,15 @@ async function fetchSymbols(): Promise<{ linear: string[]; spot: string[] }> {
     universe: { name: string; tokens: number[] }[]
   }
 
+  // The connector subscribes by display pair ("BTC-USDC", "PURR-USDC") and
+  // skips venue wire codes ("BTC", "@1"), so translate through the same
+  // symbol map it uses (loaded by connector.init()).
+  const symbols = HyperliquidSymbolMap.getInstance()
+  const toPairs = (codes: string[]) =>
+    codes.map((c) => symbols.codeToPair(c)).filter((p): p is string => !!p)
   return {
-    linear: meta.universe.map((a) => a.name),
-    spot: spotMeta.universe.map((_, i) => `@${i}`),
+    linear: toPairs(meta.universe.map((a) => a.name)),
+    spot: toPairs(spotMeta.universe.map((a) => a.name)),
   }
 }
 
@@ -236,13 +245,19 @@ async function main() {
   )
 
   // -- Spot name format test ------------------------------------------------
-  // Tests whether Hyperliquid accepts display names (PUMP-USDC) vs API
-  // symbols (@20) for candle subscriptions.
+  // Confirms the connector rejects spot wire codes and serves display pairs
+  // for candle subscriptions. Uses a liquid pair so a quiet market cannot
+  // fake a FAIL; the wire code comes from the symbol map (differs on testnet).
   if (SPOT_NAME_TEST) {
+    const spotPair = 'HYPE-USDC'
+    const spotCode =
+      HyperliquidSymbolMap.getInstance().spotPairToCode(spotPair) ?? '@107'
     console.log('\n[spot-name-test] Testing spot coin name formats...')
-    console.log('[spot-name-test] Subscribing BTC 1h (perp, should work)...')
+    console.log(
+      '[spot-name-test] Subscribing BTC-USDC 1h (perp, should work)...',
+    )
     connector.subscribeCandleCb({
-      symbol: 'BTC',
+      symbol: 'BTC-USDC',
       exchange: ExchangeEnum.hyperliquidLinear,
       interval: '1h',
     })
@@ -252,40 +267,48 @@ async function main() {
       `[spot-name-test] After perp sub: ${msgsAfterPerp} msgs (expect >0)`,
     )
 
-    console.log('[spot-name-test] Subscribing @20 1h (spot API format)...')
+    console.log(
+      `[spot-name-test] Subscribing ${spotCode} 1h (spot wire code — expect skipped)...`,
+    )
     connector.subscribeCandleCb({
-      symbol: '@20',
+      symbol: spotCode,
       exchange: ExchangeEnum.hyperliquid,
       interval: '1h',
     })
     await new Promise((r) => setTimeout(r, 8000))
     const msgsAfterSpotCode = totalMessages
     console.log(
-      `[spot-name-test] After @20 sub: ${msgsAfterSpotCode - msgsAfterPerp} new msgs`,
+      `[spot-name-test] After ${spotCode} sub: ${msgsAfterSpotCode - msgsAfterPerp} new msgs`,
     )
 
     console.log(
-      '[spot-name-test] Subscribing PUMP-USDC 1h (display name — may kill connection)...',
+      `[spot-name-test] Subscribing ${spotPair} 1h (spot display pair — should work)...`,
     )
     connector.subscribeCandleCb({
-      symbol: 'PUMP-USDC',
+      symbol: spotPair,
       exchange: ExchangeEnum.hyperliquid,
       interval: '1h',
     })
     await new Promise((r) => setTimeout(r, 15000))
     const msgsAfterDisplayName = totalMessages
     console.log(
-      `[spot-name-test] After PUMP-USDC sub: ${msgsAfterDisplayName - msgsAfterSpotCode} new msgs`,
+      `[spot-name-test] After ${spotPair} sub: ${msgsAfterDisplayName - msgsAfterSpotCode} new msgs`,
     )
 
     console.log(`\n${'-'.repeat(60)}`)
     console.log('[spot-name-test] Summary:')
-    console.log(`  BTC (perp):       ${msgsAfterPerp > 0 ? 'OK' : 'FAIL'}`)
+    // Judge each subscription by its own channel: the perp stream keeps
+    // publishing throughout, so total-message deltas cannot tell them apart.
+    const hits = (symbol: string, exchange: ExchangeEnum) =>
+      channelHits[`${symbol}@${exchange}@1hCandle`] ?? 0
     console.log(
-      `  @20 (spot code):  ${msgsAfterSpotCode > msgsAfterPerp ? 'OK' : 'FAIL — no data'}`,
+      `  BTC-USDC (perp):  ${hits('BTC-USDC', ExchangeEnum.hyperliquidLinear) > 0 ? 'OK' : 'FAIL'}`,
     )
     console.log(
-      `  PUMP-USDC (name): ${msgsAfterDisplayName > msgsAfterSpotCode ? 'OK' : 'FAIL — no data (likely killed connection)'}`,
+      `  ${spotCode} (wire code): ${hits(spotCode, ExchangeEnum.hyperliquid) > 0 ? 'UNEXPECTED — data received' : 'OK — skipped as expected'}`,
+    )
+    console.log(
+      `  ${spotPair} (pair): ${hits(spotPair, ExchangeEnum.hyperliquid) > 0 ? 'OK' : 'FAIL — no data'}`,
     )
     await redisSub.quit()
     process.exit(0)
