@@ -13,7 +13,7 @@
  * The payloads below are the real prod messages for TP order
  * D-TP-n4FvLiQneUyABqhrR0DTN7By3DQwpA on MASK-USDC (forum topic 2663): a
  * 140.26 sell that filled 51.5 and was then canceled so the TP could be
- * re-sized after a safety order filled. Reported as NEW, the 51.5 was never
+ * re-sized after a DCA order filled. Reported as NEW, the 51.5 was never
  * recorded, the deal kept counting base the account no longer held, and every
  * later TP was sized 51.5 above the free balance and rejected.
  */

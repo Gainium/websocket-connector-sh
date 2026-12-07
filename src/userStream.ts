@@ -3978,7 +3978,7 @@ class UserConnector {
             // good: bots then discovered the fill on the next PROCESS restart,
             // which in practice meant the nightly one.
             //
-            // That is how a Kraken ETH/EUR safety order filled at 16:15 UTC on
+            // That is how a Kraken ETH/EUR DCA order filled at 16:15 UTC on
             // 2026-08-28 was not booked until 07:52 the next morning — 15h38m
             // of a deal carrying twice the position the engine thought it held,
             // with its take-profit priced off the stale average. The socket had
