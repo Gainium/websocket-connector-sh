@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.38] - 2026-12-10
+
+### Fixed
+
+- Bitget USDC-margined perpetuals (`…PERP`) are subscribed to the price ticker as USDC futures, so they receive live prices, and their ticker socket is no longer judged silent and rebuilt every few minutes
+
 ## [1.16.37] - 2026-12-07
 
 ### Security
