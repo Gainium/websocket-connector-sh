@@ -24,6 +24,7 @@ import {
   splitBitgetCoinmMarkets,
 } from '../utils/bitgetInverse'
 import getAllExchangeInfo from '../utils/exchange'
+import { bitgetLinearInstType } from '../utils/bitgetLinearInstType'
 import CommonConnector from './common'
 import { findSilentClients } from './clientSilence'
 
@@ -841,13 +842,7 @@ class BitgetConnector extends CommonConnector {
           acc[index] = []
         }
         acc[index].push({
-          instType: curr.endsWith('USDC')
-            ? demo
-              ? 'SUSDC-FUTURES'
-              : 'USDC-FUTURES'
-            : demo
-              ? 'SUSDT-FUTURES'
-              : 'USDT-FUTURES',
+          instType: bitgetLinearInstType(curr, demo),
           instId: curr,
           channel: 'ticker',
         })
@@ -1032,13 +1027,7 @@ class BitgetConnector extends CommonConnector {
       market === 'spot'
         ? 'SPOT'
         : market === 'linear'
-          ? symbol.endsWith('USDC') || symbol.endsWith('PERP')
-            ? demo
-              ? 'SUSDC-FUTURES'
-              : 'USDC-FUTURES'
-            : demo
-              ? 'SUSDT-FUTURES'
-              : 'USDT-FUTURES'
+          ? bitgetLinearInstType(symbol, demo)
           : demo
             ? 'SCOIN-FUTURES'
             : 'COIN-FUTURES'
