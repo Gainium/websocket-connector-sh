@@ -13,5 +13,5 @@ test('a balance snapshot is logged by account and size, never its amounts', () =
 
 test('order events keep the full id', () => {
   const msg = { eventType: 'executionReport', uniqueMessageId: 'executionReport1X' }
-  assert.equal(streamLogLine('acc', msg), 'msg executionReport1X')
+  assert.equal(streamLogLine('acc', msg), 'acc msg executionReport1X')
 })

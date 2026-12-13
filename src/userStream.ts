@@ -707,13 +707,27 @@ const hyperliquidExpirableMap = new ExpirableMap<string, hl.Fill[]>(
   true,
 )
 
-// Running per-order fill totals for Kraken futures, keyed by exchange order id.
-// The `fills` feed is incremental; the ExecutionReport contract is cumulative.
+// Running per-order fill totals for Kraken futures, keyed by connection id AND
+// exchange order id (krakenFillKey). The `fills` feed is incremental; the
+// ExecutionReport contract is cumulative.
 // See prepareKrakenOrderMsg. Entries expire on their own so an order whose last
 // fill we never see cannot leak.
 const krakenFillTotals = new ExpirableMap<string, KrakenFillTotals>(
   60 * 60 * 1000,
 )
+
+/**
+ * The krakenFillTotals key. Two connections of one user can hold keys to the
+ * SAME Kraken futures account, and both sockets deliver every fill of it. Each
+ * connection has its own bots and its own subscribers, so each must settle and
+ * report the order itself: keyed by order id alone, whichever connection
+ * settled first claimed the order and the other skipped its FILLED as already
+ * reported, leaving its bots to the fill-failsafe sweep minutes later and
+ * without the fee. De-duplication of a redelivered fill still holds within
+ * one connection.
+ */
+const krakenFillKey = (connectionId: string, orderKey: string) =>
+  `${connectionId}:${orderKey}`
 
 // Settling a completed Kraken futures order on REST (see utils/krakenFillSettle):
 // how long to let the venue's fill history catch up with the fill that closed
@@ -3839,6 +3853,7 @@ class UserConnector {
                 ref,
                 api.provider as ExchangeEnum.kraken | ExchangeEnum.krakenUsdm,
                 settleFills,
+                id,
               )
               orders.forEach((order) => this.userStreamEvent(id, order))
             }
@@ -5465,6 +5480,7 @@ class UserConnector {
     channel: string,
     exchange: ExchangeEnum.kraken | ExchangeEnum.krakenUsdm,
     settleFills?: KrakenFillSettler,
+    connectionId = '',
   ): Promise<ExecutionReport[]> {
     if (!msg) {
       return []
@@ -5586,7 +5602,8 @@ class UserConnector {
         const fillQty = +fill.qty || 0
         const fillPrice = +fill.price || 0
         const remaining = +fill.remaining_order_qty || 0
-        const totals = krakenFillTotals.get(orderKey) ?? {
+        const totalsKey = krakenFillKey(connectionId, orderKey)
+        const totals = krakenFillTotals.get(totalsKey) ?? {
           qty: 0,
           cost: 0,
           fillIds: new Set<string>(),
@@ -5599,7 +5616,7 @@ class UserConnector {
           totals.cost += fillQty * fillPrice
           addKrakenFillFee(totals, fill)
         }
-        krakenFillTotals.set(orderKey, totals)
+        krakenFillTotals.set(totalsKey, totals)
         // The order has already been reported FILLED. Whatever arrives now is
         // an EARLIER execution delivered late (the remaining-0 fill is the last
         // one executed); its `remaining_order_qty` is stale, and a second
