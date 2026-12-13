@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.39] - 2026-12-13
+
+### Fixed
+
+- Kraken Futures: when two connections hold keys to the same Kraken Futures account, each connection now reports an order's fills, including the final FILLED, to its own bots. Fill totals were shared across connections, so whichever connection finished the order first claimed it and the other dropped its FILLED report.
+
 ## [1.16.38] - 2026-12-10
 
 ### Fixed
