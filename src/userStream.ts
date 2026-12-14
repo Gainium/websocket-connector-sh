@@ -4173,6 +4173,13 @@ class UserConnector {
         })
         const stopMethod = async () => stream.stop()
         const onAuthReject = async (reason: string, opened: boolean) => {
+          // A keepalive and a reconnect can both be refused for the same
+          // dead agent; only the first arms the breaker and notifies (the
+          // check and the arm below run in one synchronous step).
+          if ((this.authCooldownUntil.get(id) ?? 0) > Date.now()) {
+            await stopMethod()
+            return
+          }
           const { cooldownMs, strikes } = this.armAuthCooldown(
             id,
             userId,

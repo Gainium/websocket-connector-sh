@@ -218,6 +218,7 @@ export const asterSignedRequest = async <T = unknown>(
   creds: AsterCredentials,
   hosts: AsterHosts = asterHosts(),
   fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000,
 ): Promise<T> => {
   let lastErr: AsterRestError | undefined
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -225,6 +226,8 @@ export const asterSignedRequest = async <T = unknown>(
     const res = await fetchImpl(`${hosts.rest}${path}?${q}`, {
       method,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      // A hung request must fail, not hold the caller's open/keepalive.
+      signal: AbortSignal.timeout(timeoutMs),
     })
     const text = await res.text()
     let body: any

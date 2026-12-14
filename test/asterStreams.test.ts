@@ -301,12 +301,75 @@ test('UserConnector asterUsdm branch: opens through AsterUserStream and relays n
   }
 })
 
+test('UserConnector asterUsdm: two refusals for one dead agent arm the breaker once', async () => {
+  const proto = AsterUserStream.prototype as any
+  const origStart = proto.start
+  const origStop = proto.stop
+  const started: any[] = []
+  proto.start = async function () {
+    started.push(this)
+  }
+  proto.stop = function () {}
+  try {
+    const uc = new UserConnector(true) as any
+    uc.userStreamEvent = () => undefined
+    uc.paceAfterOpen = async () => undefined
+    const notices: string[] = []
+    const heals: number[] = []
+    uc.publishAuthRejectNotice = (_e: string, _u: string, reason: string) =>
+      notices.push(reason)
+    uc.scheduleAuthSelfHeal = (_id: string, subs: number) => heals.push(subs)
+    await uc.openStreamCallback(
+      {
+        userId: 'u2',
+        api: {
+          provider: ExchangeEnum.asterUsdm,
+          key: '0xUser',
+          secret: VECTOR.pk,
+        },
+      },
+      'room-dead',
+    )
+    const stream = started[0]
+    // Keepalive and reconnect both refused, back to back.
+    stream.emit('exception', {
+      message: 'No agent found',
+      code: -1000,
+      auth: true,
+    })
+    stream.emit('exception', {
+      message: 'No agent found',
+      code: -1000,
+      auth: true,
+    })
+    await wait(20)
+    assert.equal(notices.length, 1)
+    assert.equal(heals.length, 1)
+    assert.equal(uc.authCooldownStrikes.get('room-dead'), 1)
+    assert.equal(uc.subscribersMap.has('room-dead'), false)
+  } finally {
+    proto.start = origStart
+    proto.stop = origStop
+  }
+})
+
 /** A stand-in socket: emits `open` on the next tick, `close` when closed. */
 class FakeSocket extends EventEmitter {
   closed = false
-  constructor(public url: string) {
+  terminated = false
+  pings = 0
+  /** false = a half-open peer: pings vanish, no pong ever comes back. */
+  answersPing = true
+  constructor(
+    public url: string,
+    opens = true,
+  ) {
     super()
-    setImmediate(() => this.emit('open'))
+    if (opens) setImmediate(() => this.emit('open'))
+  }
+  ping() {
+    this.pings++
+    if (this.answersPing) setImmediate(() => this.emit('pong'))
   }
   close() {
     if (this.closed) return
@@ -314,9 +377,147 @@ class FakeSocket extends EventEmitter {
     setImmediate(() => this.emit('close', 1000))
   }
   terminate() {
+    this.terminated = true
     this.close()
   }
 }
+
+const TEST_PK = VECTOR.pk
+const okKey = (key = 'k') =>
+  ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ listenKey: key }),
+  }) as any
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+test('a listenKey POST that answers after the open timeout never opens a second socket', async () => {
+  const sockets: FakeSocket[] = []
+  let call = 0
+  const fetchImpl = (async () => {
+    call++
+    // The first reconnect's POST hangs past openTimeoutMs, then answers.
+    if (call === 2) await wait(120)
+    return okKey()
+  }) as any
+  const s = new AsterUserStream({
+    creds: { user: '0x1', signerKey: TEST_PK },
+    fetchImpl,
+    reconnectMs: 5,
+    maxReconnectMs: 5,
+    openTimeoutMs: 50,
+    keepaliveMs: 1e9,
+    pingMs: 1e9,
+    createSocket: (u) => {
+      const w = new FakeSocket(u)
+      sockets.push(w)
+      return w as any
+    },
+  })
+  let msgs = 0
+  s.on('message', () => msgs++)
+  s.on('exception', () => null)
+  await s.start()
+  sockets[0].closed = true // venue drop
+  sockets[0].emit('close', 1006)
+  await wait(300)
+  // Exactly one live socket at any time: the late POST's attempt was dropped.
+  assert.equal(sockets.filter((w) => !w.closed).length, 1)
+  s.stop()
+  const live = sockets.filter((w) => !w.closed)
+  for (const w of sockets) {
+    w.emit(
+      'message',
+      Buffer.from('{"e":"ORDER_TRADE_UPDATE","E":1,"T":1,"o":{}}'),
+    )
+  }
+  assert.equal(live.length, 0)
+  assert.equal(msgs, 0, 'no frame reaches the owner after stop()')
+})
+
+test('a REST call that hangs is aborted by its timeout', async () => {
+  // Never answers on its own; only an abort ends it.
+  const fetchImpl = ((_u: string, init: { signal?: AbortSignal }) =>
+    new Promise((_, reject) =>
+      init.signal?.addEventListener('abort', () => reject(init.signal?.reason)),
+    )) as any
+  const t = Date.now()
+  // AbortSignal.timeout's timer is unref'd; keep the test's loop alive.
+  const hold = setInterval(() => null, 1000)
+  try {
+    await assert.rejects(
+      asterSignedRequest(
+        'POST',
+        '/fapi/v3/listenKey',
+        {},
+        { user: '0x1', signerKey: TEST_PK },
+        asterHosts(true),
+        fetchImpl,
+        40,
+      ),
+      (err: any) => err?.name === 'TimeoutError',
+    )
+  } finally {
+    clearInterval(hold)
+  }
+  assert.ok(Date.now() - t < 1000)
+})
+
+test('a half-open socket (no pong, no frames) is terminated and re-dialled', async () => {
+  const sockets: FakeSocket[] = []
+  const s = new AsterUserStream({
+    creds: { user: '0x1', signerKey: TEST_PK },
+    fetchImpl: (async () => okKey()) as any,
+    reconnectMs: 5,
+    keepaliveMs: 1e9,
+    pingMs: 10,
+    pongTimeoutMs: 60,
+    createSocket: (u) => {
+      const w = new FakeSocket(u)
+      sockets.push(w)
+      return w as any
+    },
+  })
+  s.on('exception', () => null)
+  const reconnected = new Promise((r) => s.once('reconnected', r))
+  await s.start()
+  // A healthy socket answering pings is left alone.
+  await wait(120)
+  assert.equal(sockets.length, 1)
+  assert.equal(sockets[0].terminated, false)
+  assert.ok(sockets[0].pings > 3)
+  // The peer vanishes without a FIN.
+  sockets[0].answersPing = false
+  await reconnected
+  assert.equal(sockets[0].terminated, true)
+  assert.equal(sockets.length, 2)
+  s.stop()
+})
+
+test('a failed first handshake rejects without reporting a reconnect', async () => {
+  const sockets: FakeSocket[] = []
+  const s = new AsterUserStream({
+    creds: { user: '0x1', signerKey: TEST_PK },
+    fetchImpl: (async () => okKey()) as any,
+    reconnectMs: 5,
+    keepaliveMs: 1e9,
+    pingMs: 1e9,
+    createSocket: (u) => {
+      const w = new FakeSocket(u, false)
+      sockets.push(w)
+      setImmediate(() => w.close()) // refused before open
+      return w as any
+    },
+  })
+  let reconnecting = 0
+  s.on('reconnecting', () => reconnecting++)
+  s.on('exception', () => null)
+  await assert.rejects(s.start(), /closed before open/)
+  await wait(50)
+  assert.equal(reconnecting, 0)
+  assert.equal(sockets.length, 1)
+  s.stop()
+})
 
 test('AsterUserStream: signed listenKey, /ws/<key>, re-created after listenKeyExpired', async () => {
   const calls: { method: string; url: string }[] = []

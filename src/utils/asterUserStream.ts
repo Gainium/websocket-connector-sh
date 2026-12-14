@@ -39,6 +39,12 @@ export type AsterUserStreamOptions = {
   reconnectMs?: number
   maxReconnectMs?: number
   openTimeoutMs?: number
+  /** Client ping interval. */
+  pingMs?: number
+  /** No pong and no frame for this long → the socket is terminated. */
+  pongTimeoutMs?: number
+  /** Per REST call (listenKey POST/PUT). */
+  requestTimeoutMs?: number
   fetchImpl?: typeof fetch
   /** Injectable for tests. */
   createSocket?: (url: string) => WebSocket
@@ -63,8 +69,13 @@ export class AsterUserStream extends EventEmitter {
   private listenKey = ''
   private keepaliveTimer: NodeJS.Timeout | null = null
   private reconnectTimer: NodeJS.Timeout | null = null
+  private heartbeatTimer: NodeJS.Timeout | null = null
   private stopped = false
   private failures = 0
+  private attemptGen = 0
+  private lastSeen = 0
+  private pingMs: number
+  private pongTimeoutMs: number
 
   constructor(private opts: AsterUserStreamOptions) {
     super()
@@ -73,6 +84,8 @@ export class AsterUserStream extends EventEmitter {
     this.reconnectMs = opts.reconnectMs ?? 3500
     this.maxReconnectMs = opts.maxReconnectMs ?? 60 * 1000
     this.openTimeoutMs = opts.openTimeoutMs ?? 30 * 1000
+    this.pingMs = opts.pingMs ?? 30 * 1000
+    this.pongTimeoutMs = opts.pongTimeoutMs ?? 75 * 1000
   }
 
   get wsUrl() {
@@ -87,6 +100,7 @@ export class AsterUserStream extends EventEmitter {
       this.opts.creds,
       this.hosts,
       this.opts.fetchImpl,
+      this.opts.requestTimeoutMs ?? Math.min(10_000, this.openTimeoutMs),
     )
   }
 
@@ -121,15 +135,30 @@ export class AsterUserStream extends EventEmitter {
     this.armKeepalive()
   }
 
+  /**
+   * One attempt: listenKey, then a socket. Settles exactly once. Whatever this
+   * attempt produced after it already settled (timed out, superseded by a
+   * newer attempt, or `stop()`ped) is closed, never adopted: a slow POST that
+   * answers after its timeout must not open a second socket on the same key.
+   * A failure BEFORE the socket opened only rejects; the caller decides
+   * whether to retry, so a failed first handshake is not reported as a
+   * reconnect.
+   */
   private connect() {
+    const attempt = ++this.attemptGen
     return new Promise<void>((resolve, reject) => {
       let settled = false
+      let ws: WebSocket | null = null
+      const stale = () => settled || this.stopped || attempt !== this.attemptGen
       const done = (err?: Error) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
-        if (err) reject(err)
-        else resolve()
+        if (err) {
+          // Never leave a not-yet-open socket of a failed attempt behind.
+          if (ws) this.discard(ws)
+          reject(err)
+        } else resolve()
       }
       const timer = setTimeout(
         () => done(new Error('Aster user stream open timeout')),
@@ -137,33 +166,63 @@ export class AsterUserStream extends EventEmitter {
       )
       this.createListenKey()
         .then(() => {
-          if (this.stopped) {
-            return done(new Error('Aster user stream stopped'))
+          if (stale()) {
+            return done(new Error('Aster user stream attempt superseded'))
           }
-          const ws = this.opts.createSocket
+          const sock = this.opts.createSocket
             ? this.opts.createSocket(this.wsUrl)
             : new WebSocket(this.wsUrl)
-          this.ws = ws
-          ws.on('open', () => {
+          ws = sock
+          this.ws = sock
+          let opened = false
+          sock.on('open', () => {
+            if (stale()) {
+              this.discard(sock)
+              return
+            }
+            opened = true
             this.failures = 0
+            this.armHeartbeat(sock)
             this.emit('open', { wsUrl: `${this.hosts.ws}/ws/<listenKey>` })
             done()
           })
-          ws.on('message', (data: WebSocket.RawData) => this.onFrame(data))
-          ws.on('error', (err: Error) => {
+          sock.on('message', (data: WebSocket.RawData) => {
+            this.lastSeen = Date.now()
+            this.onFrame(data)
+          })
+          sock.on('pong', () => {
+            this.lastSeen = Date.now()
+          })
+          sock.on('error', (err: Error) => {
             this.emit('exception', {
               message: err?.message ?? String(err),
               auth: false,
             } as AsterStreamException)
             done(err)
           })
-          ws.on('close', (code: number) => {
-            if (this.ws === ws) {
+          sock.on('close', (code: number) => {
+            this.clearHeartbeat()
+            // A closed socket is finished: nothing from it may reach the
+            // owner again, whatever the transport does next.
+            sock.removeAllListeners('message')
+            sock.removeAllListeners('pong')
+            sock.removeAllListeners('close')
+            sock.on('error', () => null)
+            try {
+              sock.terminate?.()
+            } catch {
+              /* already closed */
+            }
+            const current = this.ws === sock
+            if (current) {
               this.ws = null
             }
             this.emit('close', { code })
-            done(new Error(`Aster user stream closed before open (${code})`))
-            if (!this.stopped && this.ws === null) {
+            if (!opened) {
+              done(new Error(`Aster user stream closed before open (${code})`))
+              return
+            }
+            if (current && !this.stopped) {
               this.scheduleReconnect()
             }
           })
@@ -174,6 +233,65 @@ export class AsterUserStream extends EventEmitter {
           done(err instanceof Error ? err : new Error(ex.message))
         })
     })
+  }
+
+  /** Close a socket for good: no events from it reach the owner again. */
+  private discard(ws: WebSocket) {
+    if (this.ws === ws) this.ws = null
+    ws.removeAllListeners('message')
+    ws.removeAllListeners('close')
+    ws.removeAllListeners('open')
+    ws.on('error', () => null)
+    try {
+      ws.terminate?.()
+    } catch {
+      try {
+        ws.close()
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+
+  /**
+   * Client-side heartbeat. A half-open socket (the peer vanished without a
+   * FIN) never fires `close`, and the REST keepalive keeps succeeding, so
+   * without this the stream goes deaf with no signal. Ping every `pingMs`;
+   * no pong and no frame for `pongTimeoutMs` → terminate, and the close path
+   * re-dials.
+   */
+  private armHeartbeat(ws: WebSocket) {
+    this.clearHeartbeat()
+    this.lastSeen = Date.now()
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws !== ws) {
+        this.clearHeartbeat()
+        return
+      }
+      if (Date.now() - this.lastSeen > this.pongTimeoutMs) {
+        this.emit('exception', {
+          message: `Aster user stream silent for ${this.pongTimeoutMs}ms, terminating`,
+          auth: false,
+        } as AsterStreamException)
+        this.clearHeartbeat()
+        try {
+          ws.terminate()
+        } catch {
+          ws.close()
+        }
+        return
+      }
+      try {
+        ws.ping()
+      } catch {
+        /* a dead socket is caught by the silence check */
+      }
+    }, this.pingMs)
+  }
+
+  private clearHeartbeat() {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
+    this.heartbeatTimer = null
   }
 
   private onFrame(data: WebSocket.RawData) {
@@ -249,10 +367,12 @@ export class AsterUserStream extends EventEmitter {
 
   stop() {
     this.stopped = true
+    this.attemptGen++
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer)
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.keepaliveTimer = null
     this.reconnectTimer = null
+    this.clearHeartbeat()
     const ws = this.ws
     this.ws = null
     if (ws) {
