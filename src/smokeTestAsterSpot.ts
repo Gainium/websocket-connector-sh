@@ -15,14 +15,15 @@
  *    places one ASTERUSDT BUY LIMIT well below the market with a direct
  *    agent-signed REST call, cancels it, and asserts NEW then CANCELED arrive
  *    normalised (CANCELED carrying the order's client id). Then one small
- *    MARKET BUY (a fill: fee and fee asset passed through) and a 1 USDT
+ *    MARKET BUY and a MARKET SELL of what it bought (fills: fee and fee
+ *    asset passed through) and a 1 USDT
  *    perps→spot→perps transfer (`outboundAccountPosition`). Orders are always
  *    cancelled and the stream closed, even on failure.
  *
  * Usage:
  *   PRICEROLE=all ts-node core/src/smokeTestAsterSpot.ts [durationSeconds] [--record <dir>]
  *
- * Credentials: `ASTER_SMOKE_CREDS` or `~/.claude/gainium-aster-testnet-spot.json`
+ * Credentials: `ASTER_SMOKE_CREDS` or `~/.claude/gainium-aster-testnet-spot-ares.json`
  * with `{ user, signer, signerKey }` (an agent approved for spot). The key is
  * never printed.
  */
@@ -140,7 +141,7 @@ async function main() {
   // ---- user stream (runs alongside the price wait) -----------------------
   const credsPath =
     process.env.ASTER_SMOKE_CREDS ??
-    path.join(os.homedir(), '.claude', 'gainium-aster-testnet-spot.json')
+    path.join(os.homedir(), '.claude', 'gainium-aster-testnet-spot-ares.json')
   const userTest = fs.existsSync(credsPath)
     ? runUserStream(credsPath, hosts, perpsHosts, asterSignedRequest)
     : Promise.resolve(
@@ -365,41 +366,82 @@ async function runUserStream(
       check('LIMIT NEW + CANCELED', false, `${(e as Error).message}`)
     }
 
-    // A fill: fee and fee asset as the venue sends them.
-    const marketId = `smoke-astersm-${Date.now()}`
-    try {
-      await signed(
-        'POST',
-        '/api/v3/order',
-        {
-          symbol,
-          side: 'BUY',
-          type: 'MARKET',
-          quoteOrderQty: Math.ceil(minNotional * 1.5).toString(),
-          newClientOrderId: marketId,
-        },
-        creds,
-        hosts,
-      )
-      const filled = await byStatus('FILLED', marketId)
-      check(
-        'MARKET fill normalised with fee asset',
-        !!filled &&
-          Number(filled.totalTradeQuantity) > 0 &&
-          typeof filled.commissionAsset === 'string' &&
-          filled.commissionAsset.length > 0,
-        filled
-          ? JSON.stringify({
-              X: filled.orderStatus,
-              z: filled.totalTradeQuantity,
-              L: filled.priceLastTrade,
-              n: filled.commission,
-              N: filled.commissionAsset,
-            })
-          : 'no FILLED event',
-      )
-    } catch (e) {
-      check('MARKET fill normalised with fee asset', false, `${e}`)
+    // Fills: a tiny MARKET buy, then a MARKET sell of what it left us, so
+    // the venue's fee and fee asset arrive on both sides.
+    const quote = Math.max(6, Math.ceil(minNotional * 1.3))
+    let held = 0
+    for (const side of ['BUY', 'SELL'] as const) {
+      const cid = `smoke-astersm-${side}-${Date.now()}`
+      try {
+        if (side === 'SELL') {
+          held = Math.floor(held / step) * step
+          if (held * Number(last.price) < minNotional) {
+            throw new Error(`nothing sellable left (${held})`)
+          }
+        }
+        await signed(
+          'POST',
+          '/api/v3/order',
+          side === 'BUY'
+            ? {
+                symbol,
+                side,
+                type: 'MARKET',
+                quoteOrderQty: quote.toString(),
+                newClientOrderId: cid,
+              }
+            : {
+                symbol,
+                side,
+                type: 'MARKET',
+                quantity: held.toFixed(dec(step)),
+                newClientOrderId: cid,
+              },
+          creds,
+          hosts,
+        )
+        // MARKET answers NEW synchronously and fills a few ms later.
+        const filled = await byStatus('FILLED', cid)
+        const trades = events.filter(
+          (x) =>
+            x.eventType === 'executionReport' &&
+            x.newClientOrderId === cid &&
+            x.executionType === 'TRADE',
+        )
+        if (side === 'BUY' && filled) {
+          const feeInBase = trades
+            .filter((t) => t.commissionAsset === 'ASTER')
+            .reduce((a, t) => a + Number(t.commission), 0)
+          held = Number(filled.totalTradeQuantity) - feeInBase
+        }
+        check(
+          `MARKET ${side} fill normalised with fee asset`,
+          !!filled &&
+            Number(filled.totalTradeQuantity) > 0 &&
+            trades.length > 0 &&
+            trades.every(
+              (t) =>
+                typeof t.commissionAsset === 'string' &&
+                t.commissionAsset.length > 0,
+            ),
+          filled
+            ? JSON.stringify({
+                X: filled.orderStatus,
+                z: filled.totalTradeQuantity,
+                Z: filled.totalQuoteTradeQuantity,
+                trades: trades.map((t) => ({
+                  l: t.lastTradeQuantity,
+                  L: t.priceLastTrade,
+                  n: t.commission,
+                  N: t.commissionAsset,
+                  m: t.isBuyerMaker,
+                })),
+              })
+            : 'no FILLED event',
+        )
+      } catch (e) {
+        check(`MARKET ${side} fill normalised with fee asset`, false, `${e}`)
+      }
     }
 
     // Balance event: 1 USDT perps → spot → perps.

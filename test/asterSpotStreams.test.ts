@@ -8,11 +8,12 @@
  * - `fixtures/aster/spot-ws-market-frames.json`: real testnet captures from
  *   `sstream` (`!ticker@arr` ASTERUSDT/BTCUSDT rows, an open and a closed
  *   `asterusdt@kline_1m` combined-stream frame).
- * - `fixtures/aster/spot-userStream-account.json`: the two
- *   `outboundAccountPosition` frames a real spot listenKey stream delivered
- *   for a 1 USDT perps → spot → perps transfer.
- * - The `executionReport` frames below follow the field list of Aster's spot
- *   user-stream docs (no `C`; `ap`, `ot` extra), not a capture.
+ * - `fixtures/aster/spot-userStream-events.json`: every frame one real spot
+ *   listenKey stream delivered (client order ids shortened) for an ASTERUSDT
+ *   LIMIT BUY placed far below the market and cancelled, a MARKET BUY by
+ *   quote amount (fee charged in ASTER), a MARKET SELL of what it bought (fee
+ *   in USDT), and a 1 USDT perps → spot → perps transfer. Aster's
+ *   `executionReport` has no `C`; it adds `ap`, `ot`, `ba`, `qa` and `h`.
  *
  * Nothing here opens a socket or reaches Redis or Aster.
  */
@@ -41,7 +42,13 @@ const fixture = (name: string) =>
     fs.readFileSync(path.join(__dirname, 'fixtures', 'aster', name), 'utf8'),
   )
 const market = fixture('spot-ws-market-frames.json')
-const accountFrames: any[] = fixture('spot-userStream-account.json')
+const userFrames: any[] = fixture('spot-userStream-events.json')
+const reports = userFrames.filter((f) => f.e === 'executionReport')
+const accountFrames = userFrames.filter(
+  (f) => f.e === 'outboundAccountPosition',
+)
+const frame = (c: string, X: string) =>
+  reports.find((f) => f.c === c && f.X === X)
 
 /** Throwaway key (never funded), the same vector as the perps tests. */
 const PK = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'
@@ -315,100 +322,77 @@ test('stalls: a spot price stall re-dials only the spot ticker; a candle stall r
 
 // ---- user stream ------------------------------------------------------------
 
-/** Aster spot `executionReport` per the venue's docs: no `C`, extra `ap`/`ot`. */
-const report = (over: Record<string, unknown> = {}) => ({
-  e: 'executionReport',
-  E: 1797278200000,
-  s: 'ASTERUSDT',
-  c: 'D-BO-abc123',
-  S: 'BUY',
-  o: 'LIMIT',
-  f: 'GTC',
-  q: '20.00',
-  p: '0.30000',
-  ap: '0',
-  P: '0',
-  x: 'NEW',
-  X: 'NEW',
-  i: 27,
-  l: '0',
-  z: '0',
-  L: '0',
-  n: '0',
-  N: null,
-  T: 1797278200000,
-  t: -1,
-  m: false,
-  ot: 'LIMIT',
-  O: 1797278200000,
-  Z: '0',
-  Y: '0',
-  Q: '0',
-  ...over,
-})
-
-test('spot executionReport → Binance spot report; CANCELED carries the client id the engine reads', () => {
-  const placed = convertAsterSpot(report()) as any
+test('captured LIMIT NEW → CANCELED: CANCELED carries the client id the engine reads', () => {
+  const rawCancel = frame('smoke-asters-limit', 'CANCELED')
+  assert.equal(rawCancel.C, undefined, 'the venue sends no C')
+  const placed = convertAsterSpot(frame('smoke-asters-limit', 'NEW')) as any
   assert.equal(placed.eventType, 'executionReport')
   assert.equal(placed.symbol, 'ASTERUSDT')
-  assert.equal(placed.newClientOrderId, 'D-BO-abc123')
+  assert.equal(placed.side, 'BUY')
+  assert.equal(placed.orderType, 'LIMIT')
+  assert.equal(placed.newClientOrderId, 'smoke-asters-limit')
   assert.equal(placed.orderStatus, 'NEW')
-  assert.equal(placed.orderId, 27)
-  assert.equal(placed.price, '0.30000')
-  assert.equal(placed.quantity, '20.00')
+  assert.equal(placed.executionType, 'NEW')
+  assert.equal(placed.orderId, 1671441322)
+  assert.equal(placed.price, '0.30679')
+  assert.equal(placed.quantity, '24.45')
 
   // main-app getOrderStatus(): CANCELED → originalClientOrderId.
-  const cancelled = convertAsterSpot(report({ x: 'CANCELED', X: 'CANCELED' }))
-  assert.equal((cancelled as any).originalClientOrderId, 'D-BO-abc123')
+  const cancelled = convertAsterSpot(rawCancel) as any
+  assert.equal(cancelled.orderStatus, 'CANCELED')
+  assert.equal(cancelled.executionType, 'CANCELED')
+  assert.equal(cancelled.orderId, 1671441322)
+  assert.equal(cancelled.originalClientOrderId, 'smoke-asters-limit')
   // A `C` the venue may send one day wins, as on Binance.
-  const withC = convertAsterSpot(
-    report({ x: 'CANCELED', X: 'CANCELED', c: 'cancel-req', C: 'D-BO-abc123' }),
-  )
-  assert.equal((withC as any).originalClientOrderId, 'D-BO-abc123')
-  assert.equal((withC as any).newClientOrderId, 'cancel-req')
+  const withC = convertAsterSpot({
+    ...rawCancel,
+    c: 'cancel-req',
+    C: 'smoke-asters-limit',
+  }) as any
+  assert.equal(withC.originalClientOrderId, 'smoke-asters-limit')
+  assert.equal(withC.newClientOrderId, 'cancel-req')
 })
 
-test('spot fill keeps the venue fee and its ASTER asset untouched', () => {
-  const fill = convertAsterSpot(
-    report({
-      o: 'MARKET',
-      ot: 'MARKET',
-      x: 'TRADE',
-      X: 'FILLED',
-      l: '20.00',
-      z: '20.00',
-      L: '0.38512',
-      ap: '0.38512',
-      n: '0.00412',
-      N: 'ASTER',
-      t: 9001,
-      Z: '7.70240',
-      Y: '7.70240',
-    }),
-  ) as any
-  assert.equal(fill.orderStatus, 'FILLED')
-  assert.equal(fill.executionType, 'TRADE')
-  assert.equal(fill.totalTradeQuantity, '20.00')
-  assert.equal(fill.lastTradeQuantity, '20.00')
-  assert.equal(fill.priceLastTrade, '0.38512')
-  assert.equal(fill.commission, '0.00412')
-  assert.equal(fill.commissionAsset, 'ASTER')
-  assert.equal(fill.totalQuoteTradeQuantity, '7.70240')
-  assert.equal(fill.tradeId, 9001)
+test('captured MARKET fills keep the venue fee and its asset: ASTER on the buy, USDT on the sell', () => {
+  // A MARKET order answers NEW first (a buy by quote amount: q 0, Q 7).
+  const buyNew = convertAsterSpot(frame('smoke-astersm-buy', 'NEW')) as any
+  assert.equal(buyNew.orderType, 'MARKET')
+  assert.equal(buyNew.quantity, '0')
+  assert.equal(buyNew.quoteOrderQuantity, '7')
+  assert.equal(buyNew.commissionAsset, undefined)
+
+  const buy = convertAsterSpot(frame('smoke-astersm-buy', 'FILLED')) as any
+  assert.equal(buy.executionType, 'TRADE')
+  assert.equal(buy.orderId, 1671441338)
+  assert.equal(buy.lastTradeQuantity, '18.25')
+  assert.equal(buy.totalTradeQuantity, '18.25')
+  assert.equal(buy.priceLastTrade, '0.38352')
+  assert.equal(buy.totalQuoteTradeQuantity, '6.99924000')
+  assert.equal(buy.lastQuoteTransacted, '6.99924000')
+  assert.equal(buy.commission, '0.01733750')
+  assert.equal(buy.commissionAsset, 'ASTER')
+  assert.equal(buy.tradeId, 37173595)
+
+  const sell = convertAsterSpot(frame('smoke-astersm-sell', 'FILLED')) as any
+  assert.equal(sell.side, 'SELL')
+  assert.equal(sell.quantity, '18.23')
+  assert.equal(sell.totalTradeQuantity, '18.23')
+  assert.equal(sell.priceLastTrade, '0.38333')
+  assert.equal(sell.commission, '0.00698811')
+  assert.equal(sell.commissionAsset, 'USDT')
 })
 
 test('captured outboundAccountPosition frames normalise to balances', () => {
-  const [inbound, outbound] = accountFrames.map(
-    (f) => convertAsterSpot(f) as any,
-  )
-  assert.equal(inbound.eventType, 'outboundAccountPosition')
-  assert.deepEqual(inbound.balances, [
-    { asset: 'USDT', free: '51', locked: '0' },
+  const converted = accountFrames.map((f) => convertAsterSpot(f) as any)
+  assert.equal(converted.length, 8)
+  assert.ok(converted.every((c) => c.eventType === 'outboundAccountPosition'))
+  // After the MARKET buy: USDT and the ASTER it bought, net of the fee.
+  assert.deepEqual(converted[3].balances, [
+    { asset: 'USDT', free: '119.62017394', locked: '0' },
+    { asset: 'ASTER', free: '18.23540760', locked: '0' },
   ])
-  assert.deepEqual(outbound.balances, [
-    { asset: 'USDT', free: '50', locked: '0' },
-  ])
-  assert.equal(inbound.eventTime, accountFrames[0].E)
+  assert.equal(converted[3].eventTime, accountFrames[3].E)
+  assert.equal(converted[3].lastAccountUpdate, accountFrames[3].u)
   // A frame without `u` falls back to `T`.
   const { u: _u, ...noU } = accountFrames[0]
   assert.equal((convertAsterSpot(noU) as any).lastAccountUpdate, noU.T)
@@ -519,8 +503,8 @@ test('UserConnector aster branch: opens a spot AsterUserStream and relays spot r
       signerKey: PK,
     })
     assert.equal(uc.subscribersMap.get('room-aster-spot'), 1)
-    instance.emit('message', report())
-    instance.emit('message', report({ x: 'CANCELED', X: 'CANCELED' }))
+    instance.emit('message', frame('smoke-asters-limit', 'NEW'))
+    instance.emit('message', frame('smoke-asters-limit', 'CANCELED'))
     instance.emit('message', accountFrames[0])
     assert.deepEqual(
       relayed.map((r) => r.eventType + ':' + (r.orderStatus ?? '')),
@@ -530,7 +514,7 @@ test('UserConnector aster branch: opens a spot AsterUserStream and relays spot r
         'outboundAccountPosition:',
       ],
     )
-    assert.equal(relayed[1].originalClientOrderId, 'D-BO-abc123')
+    assert.equal(relayed[1].originalClientOrderId, 'smoke-asters-limit')
     uc.closeStreamCallback('room-aster-spot')
     assert.equal(stopped, 1)
   } finally {
