@@ -115,6 +115,7 @@ const FAMILY_VARIANTS: Record<string, ExchangeEnum[]> = {
   hyperliquid: [ExchangeEnum.hyperliquid, ExchangeEnum.hyperliquidLinear],
   kraken: [ExchangeEnum.kraken, ExchangeEnum.krakenUsdm],
   coinbase: [ExchangeEnum.coinbase],
+  aster: [ExchangeEnum.asterUsdm],
 }
 
 /** ExchangeEnum → which Worker key in this.workers handles it. */
@@ -220,6 +221,9 @@ class Connector {
   }
   get isKraken() {
     return this.isFamilyNeeded('kraken')
+  }
+  get isAster() {
+    return this.isFamilyNeeded('aster')
   }
 
   /**
@@ -550,6 +554,9 @@ class Connector {
     if (this.isKraken) {
       this.initWorker(ExchangeEnum.kraken)
     }
+    if (this.isAster) {
+      this.initWorker(ExchangeEnum.asterUsdm)
+    }
   }
 
   stop() {
@@ -570,6 +577,7 @@ class Connector {
     const bitgetWorker = this.workers.get(ExchangeEnum.bitget)
     const hyperliquidWorker = this.workers.get(ExchangeEnum.hyperliquid)
     const krakenWorker = this.workers.get(ExchangeEnum.kraken)
+    const asterWorker = this.workers.get(ExchangeEnum.asterUsdm)
     bybitWorker?.on('exit', () => null)
     bybitWorker?.terminate()
     binanceWorker?.on('exit', () => null)
@@ -586,6 +594,8 @@ class Connector {
     hyperliquidWorker?.terminate()
     krakenWorker?.on('exit', () => null)
     krakenWorker?.terminate()
+    asterWorker?.on('exit', () => null)
+    asterWorker?.terminate()
   }
 }
 

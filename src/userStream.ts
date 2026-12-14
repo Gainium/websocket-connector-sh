@@ -155,6 +155,11 @@ import {
   bitgetInverseQtyUnit,
 } from './utils/bitgetInverse'
 import { netFeeLines, signedFeeCost } from './utils/feeCost'
+import {
+  AsterUserStream,
+  type AsterStreamException,
+} from './utils/asterUserStream'
+import { isAsterAuthReject, type AsterRestError } from './utils/asterSign'
 
 const mutex = new IdMutex()
 
@@ -181,6 +186,7 @@ export type PaperExchangeType =
   | ExchangeEnum.paperHyperliquidLinear
   | ExchangeEnum.paperKraken
   | ExchangeEnum.paperKrakenUsdm
+  | ExchangeEnum.paperAsterUsdm
 
 export const paperExchanges = [
   ExchangeEnum.paperFtx,
@@ -205,6 +211,7 @@ export const paperExchanges = [
   ExchangeEnum.paperHyperliquidLinear,
   ExchangeEnum.paperKraken,
   ExchangeEnum.paperKrakenUsdm,
+  ExchangeEnum.paperAsterUsdm,
 ]
 
 export enum BybitHost {
@@ -1795,6 +1802,7 @@ class UserConnector {
     if (p.includes('okx')) return 650
     if (p.includes('bitget')) return 2000
     if (p.includes('kraken')) return 2000
+    if (p.includes('aster')) return 250
     return 0 // kucoin, coinbase, hyperliquid (its own pacing), paper
   }
 
@@ -4146,6 +4154,97 @@ class UserConnector {
           this.saveUser(findUser)
           return this.logger(
             `${(err as Error)?.message ?? err} ${api.provider}`,
+            true,
+          )
+        }
+      }
+      if (api.provider === ExchangeEnum.asterUsdm) {
+        // Aster: Binance-USDⓈ-M frames over a listenKey stream, but the key
+        // is created and kept alive by agent-signed v3 calls, so the vendor
+        // Binance client (HMAC) cannot be used. `api.key` = main wallet,
+        // `api.secret` = agent private key, `api.passphrase` = agent address
+        // (optional, derived from the key when absent).
+        const stream = new AsterUserStream({
+          creds: {
+            user: api.key,
+            signer: api.passphrase || undefined,
+            signerKey: api.secret,
+          },
+        })
+        const stopMethod = async () => stream.stop()
+        const onAuthReject = async (reason: string, opened: boolean) => {
+          const { cooldownMs, strikes } = this.armAuthCooldown(
+            id,
+            userId,
+            Date.now(),
+            this.credFingerprint(api),
+          )
+          await stopMethod()
+          this.publishAuthRejectNotice(api.provider, userId, reason, id)
+          this.logger(
+            `${id} ${userId} Aster agent rejected (${reason}); circuit-broken for ${Math.round(
+              cooldownMs / 1000,
+            )}s (strike ${strikes}) ${api.provider}`,
+            true,
+          )
+          if (opened) {
+            this.users = this.users.filter((u) => u.id !== id)
+            const subs = this.subscribersMap.get(id)
+            this.subscribersMap.delete(id)
+            this.scheduleAuthSelfHeal(id, subs, msg, uuid, cooldownMs)
+          }
+        }
+        let opened = false
+        stream.on('message', (data: unknown) => {
+          this.userStreamEvent(id, convertFutures(data) as UserDataStreamEvent)
+        })
+        stream.on('open', () =>
+          this.logger(`${id} connection opened ${api.provider}`),
+        )
+        stream.on('reconnecting', (data: { delay: number }) => {
+          this.logger(
+            `${id} ws reconnecting in ${data?.delay}ms ${api.provider}`,
+          )
+          this.noteReconnectStart(id, api.provider)
+        })
+        stream.on('reconnected', () => {
+          this.logger(`${id} ws has reconnected ${api.provider}`)
+          // A reconnect may have missed fills: ask this account's bots to
+          // reconcile, as the Binance branch does.
+          this.redis?.publish(`userStreamInfo${id}`, `Subscribed to user ${id}`)
+          this.noteReconnectRecovered(id, api.provider)
+        })
+        stream.on('exception', (ex: AsterStreamException) => {
+          this.logger(
+            `${id} ${userId} ws saw error ${safeStringify(ex)} ${api.provider}`,
+            true,
+          )
+          if (ex.auth && opened) {
+            void onAuthReject(ex.message, true)
+          }
+        })
+        try {
+          await stream.start()
+          opened = true
+          findUser = { ...findUser, close: stopMethod }
+          this.subscribersMap.set(id, (this.subscribersMap.get(id) ?? 0) + 1)
+          this.logger(
+            `Stream for ${userId} room ${id} was successfully created ${api.provider}`,
+          )
+          this.logger(
+            `Was subscribed to the user ${userId} room ${id} ${api.provider}`,
+          )
+          await this.paceAfterOpen(api.provider)
+        } catch (err) {
+          await stopMethod().catch(() => null)
+          findUser = { ...findUser, pending: false }
+          this.saveUser(findUser)
+          if (isAsterAuthReject(err as AsterRestError)) {
+            await onAuthReject((err as Error).message, false)
+            return
+          }
+          return this.logger(
+            `${id} ${userId} ${(err as Error)?.message ?? err} ${api.provider}`,
             true,
           )
         }

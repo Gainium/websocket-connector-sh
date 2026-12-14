@@ -8,6 +8,7 @@ import CoinbaseConnector from './coinbase'
 import BitgetConnector from './bitget'
 import HyperliquidConnector from './hyperliquid'
 import KrakenConnector from './kraken'
+import AsterConnector from './aster'
 import logger from '../utils/logger'
 import sleep from '../utils/sleep'
 import { skipReason } from '../../type'
@@ -24,6 +25,7 @@ type ConnectorType =
   | ExchangeEnum.mexc
   | ExchangeEnum.hyperliquid
   | ExchangeEnum.kraken
+  | ExchangeEnum.asterUsdm
 
 type Payload = {
   subscribedCandlesMap: Map<ExchangeEnum, Set<string>>
@@ -61,6 +63,9 @@ const createConnector = (
   }
   if (exchange === ExchangeEnum.kraken) {
     return new KrakenConnector(payload.subscribedCandlesMap)
+  }
+  if (exchange === ExchangeEnum.asterUsdm) {
+    return new AsterConnector(payload.subscribedCandlesMap)
   }
 }
 

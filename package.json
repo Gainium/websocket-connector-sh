@@ -39,6 +39,8 @@
   "dependencies": {
     "@gainium/kucoin-api": "github:Gainium/kucoin-api",
     "@nktkas/hyperliquid": "^0.24.3",
+    "@noble/hashes": "^1.8.2",
+    "@noble/secp256k1": "^2.3.0",
     "@siebly/kraken-api": "^1.0.4",
     "amqplib": "^0.10.8",
     "axios": "^1.20.0",
