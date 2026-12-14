@@ -154,7 +154,7 @@ import {
   bitgetInversePlatformSymbol,
   bitgetInverseQtyUnit,
 } from './utils/bitgetInverse'
-import { chargeCost } from './utils/feeCost'
+import { netFeeLines, signedFeeCost } from './utils/feeCost'
 
 const mutex = new IdMutex()
 
@@ -4579,8 +4579,17 @@ class UserConnector {
           totalTradeQuantity: data.accFillSz,
           uniqueMessageId: `${data.instId}executionReport${data.uTime}${symbol}${data.state}${data.sz}${data.px}${data.accFillSz}${data.ordType}${data.clOrdId}${data.category}`,
           liquidation: data.category === 'full_liquidation',
-          feePaid: chargeCost(data.fee),
-          feeAsset: data.feeCcy,
+          // Spot/margin carry a maker rebate in its own `rebate` field (in the
+          // base coin on a sell); both are netted per currency (spec 033 §1.2).
+          // Only a settled order's 0 means a free fill (§1.3).
+          ...netFeeLines(
+            [
+              { fee: data.fee, asset: data.feeCcy },
+              { fee: data.rebate, asset: data.rebateCcy },
+            ],
+            'charge-negative',
+            data.state === 'filled',
+          ),
         }
       })
   }
@@ -4775,11 +4784,12 @@ class UserConnector {
         uniqueMessageId: `BitgetexecutionReport${Object.entries(data)
           .map(([k, v]) => `${k}:${v}`)
           .join(',')}`,
+        // Classic writes a charge negative, a rebate positive (spec 033 §1.1).
         feeBreakdown: data.feeDetail?.map((d) => ({
           asset: d.feeCoin,
-          amount: chargeCost(d.fee),
+          amount: signedFeeCost(d.fee, 'charge-negative') as string,
         })),
-        feePaid: chargeCost(primaryFeeLeg?.fee),
+        feePaid: signedFeeCost(primaryFeeLeg?.fee, 'charge-negative'),
         feeAsset: primaryFeeLeg?.feeCoin,
         // Why the venue cancelled it (v2 futures only), for the consumer's log.
         ...(data.cancelReason ? { cancelReason: data.cancelReason } : {}),
@@ -5340,11 +5350,13 @@ class UserConnector {
             : data.cumExecValue || '0',
           totalTradeQuantity: filled,
           uniqueMessageId: `BitgetUtaexecutionReport${JSON.stringify(data)}`,
+          // The unified account writes a charge positive and a rebate
+          // negative — the opposite of classic (spec 033 §1.1).
           feeBreakdown: data.feeDetail?.map((d) => ({
             asset: d.feeCoin,
-            amount: chargeCost(d.fee),
+            amount: signedFeeCost(d.fee, 'charge-positive') as string,
           })),
-          feePaid: chargeCost(primaryFeeLeg?.fee),
+          feePaid: signedFeeCost(primaryFeeLeg?.fee, 'charge-positive'),
           feeAsset: primaryFeeLeg?.feeCoin,
         } as ExecutionReport
       })

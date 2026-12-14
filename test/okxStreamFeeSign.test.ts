@@ -1,5 +1,6 @@
 /**
- * Spec: specs/017.okx-stream-fee-sign.md.
+ * Spec: specs/017.okx-stream-fee-sign.md, amended by
+ * specs/033.stream-maker-rebates-signed.md (a rebate stays a rebate).
  *
  * Run: `npm test` (node:test via ts-node/register, transpile-only).
  *
@@ -20,7 +21,11 @@ import UserConnector from '../src/userStream'
 
 const connector = () => new UserConnector(true) as any
 
-const okxOrder = (fee: string, feeCcy = 'USDT') => [
+const okxOrder = (
+  fee: string,
+  feeCcy = 'USDT',
+  over: Record<string, string> = {},
+) => [
   {
     instId: 'BTC-USDT',
     instType: 'SPOT',
@@ -40,6 +45,9 @@ const okxOrder = (fee: string, feeCcy = 'USDT') => [
     feeCcy,
     fillFee: '-0.02',
     fillFeeCcy: feeCcy,
+    rebate: '',
+    rebateCcy: '',
+    ...over,
   },
 ]
 
@@ -52,12 +60,51 @@ test('§1.1 a negative OKX charge is forwarded as its cost', () => {
   assert.equal(r.feeAsset, 'USDC')
 })
 
-test('§1.3 a non-negative OKX fee is forwarded byte-for-byte', () => {
+test('033 §1.1 a positive OKX fee is a rebate, booked negative', () => {
+  const [r] = connector().prepareOkxOrderMsg(okxOrder('0.0123'), 'SPOT')
+  assert.equal(r.feePaid, '-0.0123')
+  assert.equal(r.feeAsset, 'USDT')
+})
+
+test('033 §1.2 the separate spot rebate field is booked as a rebate', () => {
+  const [r] = connector().prepareOkxOrderMsg(
+    okxOrder('0', 'USDT', { rebate: '0.004', rebateCcy: 'USDT' }),
+    'SPOT',
+  )
+  assert.equal(r.feePaid, '-0.004')
+  assert.equal(r.feeAsset, 'USDT')
+})
+
+test('033 §1.2 charge and rebate in one currency are netted', () => {
+  const [r] = connector().prepareOkxOrderMsg(
+    okxOrder('-0.01', 'USDT', { rebate: '0.004', rebateCcy: 'USDT' }),
+    'SPOT',
+  )
+  assert.equal(Number(r.feePaid), 0.006)
+  assert.equal(r.feeAsset, 'USDT')
+})
+
+test('033 §1.2 maker sell: charge in quote, rebate in base, kept per asset', () => {
+  const [r] = connector().prepareOkxOrderMsg(
+    okxOrder('-0.01', 'USDT', { side: 'sell', rebate: '0.00001', rebateCcy: 'BTC' }),
+    'SPOT',
+  )
+  assert.equal(r.feePaid, undefined)
+  assert.deepEqual(r.feeBreakdown, [
+    { asset: 'USDT', amount: '0.01' },
+    { asset: 'BTC', amount: '-0.00001' },
+  ])
+})
+
+test('033 §1.3 a settled zero is a free fill; an unsettled zero is nothing', () => {
   const uc = connector()
-  const [positive] = uc.prepareOkxOrderMsg(okxOrder('0.0123'), 'SPOT')
-  assert.equal(positive.feePaid, '0.0123')
-  const [zero] = uc.prepareOkxOrderMsg(okxOrder('0'), 'SPOT')
-  assert.equal(zero.feePaid, '0')
+  const [filled] = uc.prepareOkxOrderMsg(okxOrder('0'), 'SPOT')
+  assert.equal(filled.feePaid, '0')
+  assert.equal(filled.feeAsset, 'USDT')
+  const [live] = uc.prepareOkxOrderMsg(okxOrder('0', 'USDT', { state: 'live' }), 'SPOT')
+  assert.equal(live.feePaid, undefined)
+  const [blank] = uc.prepareOkxOrderMsg(okxOrder(''), 'SPOT')
+  assert.equal(blank.feePaid, undefined)
 })
 
 const mainAppCore = [
@@ -80,5 +127,26 @@ test(
     const order = { baseAsset: 'BTC', quoteAsset: 'USDT', ...streamFeeFields(r) }
     assert.deepEqual(observedFeeSplit(order), { base: 0, quote: 0.05 })
     assert.deepEqual(observedFeeLegs(order), [{ asset: 'USDT', amount: 0.05 }])
+  },
+)
+
+test(
+  '033 §3 main-app books an OKX stream rebate as a negative quote cost',
+  { skip },
+  async () => {
+    const { streamFeeFields, observedFeeSplit } = await import(
+      path.join(mainAppCore as string, 'src/bot/orderFee.ts')
+    )
+    const [r] = connector().prepareOkxOrderMsg(
+      okxOrder('0', 'USDT', { rebate: '0.004', rebateCcy: 'USDT' }),
+      'SPOT',
+    )
+    const order = {
+      exchange: 'okx',
+      baseAsset: 'BTC',
+      quoteAsset: 'USDT',
+      ...streamFeeFields(r),
+    }
+    assert.deepEqual(observedFeeSplit(order), { base: 0, quote: -0.004 })
   },
 )

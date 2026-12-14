@@ -1,5 +1,7 @@
 /**
- * Spec: specs/016.bitget-stream-fee-sign.md.
+ * Spec: specs/016.bitget-stream-fee-sign.md, amended by
+ * specs/033.stream-maker-rebates-signed.md: classic writes a charge negative,
+ * the unified account (UTA) writes it positive, and a rebate stays a rebate.
  *
  * Run: `npm test` (node:test via ts-node/register, transpile-only).
  *
@@ -98,29 +100,56 @@ test('§1.1 classic: every leg of a multi-leg charge is a cost', () => {
   assert.equal(r.feeAsset, 'USDT')
 })
 
-test('§1.1 unified account: a negative charge is forwarded as its cost', () => {
+test('033 §1.1 unified account: a positive charge is forwarded as its cost', () => {
   const [r] = connector().prepareBitgetUtaOrderMsg(
-    [utaOrder([{ feeCoin: 'USDT', fee: '-0.05' }])],
+    [utaOrder([{ feeCoin: 'USDT', fee: '0.05' }])],
     ExchangeEnum.bitget,
   )
   assert.equal(r.feePaid, '0.05')
   assert.deepEqual(r.feeBreakdown, [{ asset: 'USDT', amount: '0.05' }])
 })
 
-test('§1.3 a non-negative Bitget fee is forwarded byte-for-byte', () => {
-  const uc = connector()
-  const [classic] = uc.prepareBitgetOrderMsg(
+test('033 §1.1 unified account: a negative fee is a rebate', () => {
+  const [r] = connector().prepareBitgetUtaOrderMsg(
+    [utaOrder([{ feeCoin: 'USDT', fee: '-0.05' }])],
+    ExchangeEnum.bitget,
+  )
+  assert.equal(r.feePaid, '-0.05')
+  assert.deepEqual(r.feeBreakdown, [{ asset: 'USDT', amount: '-0.05' }])
+})
+
+test('033 §1.1 classic: a positive fee is a rebate', () => {
+  const [r] = connector().prepareBitgetOrderMsg(
     classicOrder([{ feeCoin: 'USDT', fee: '0.0332526' }]),
   )
-  assert.equal(classic.feePaid, '0.0332526')
-  assert.deepEqual(classic.feeBreakdown, [
-    { asset: 'USDT', amount: '0.0332526' },
+  assert.equal(r.feePaid, '-0.0332526')
+  assert.deepEqual(r.feeBreakdown, [{ asset: 'USDT', amount: '-0.0332526' }])
+})
+
+test('033 §1.1 classic: a mixed-sign multi-leg fee keeps each leg signed', () => {
+  const [r] = connector().prepareBitgetOrderMsg(
+    classicOrder([
+      { feeCoin: 'BGB', fee: '-0.001' },
+      { feeCoin: 'USDT', fee: '0.03' },
+    ]),
+  )
+  assert.deepEqual(r.feeBreakdown, [
+    { asset: 'BGB', amount: '0.001' },
+    { asset: 'USDT', amount: '-0.03' },
   ])
+})
+
+test('§1.3 a zero or missing Bitget fee is forwarded unchanged', () => {
+  const uc = connector()
   const [uta] = uc.prepareBitgetUtaOrderMsg(
     [utaOrder([{ feeCoin: 'USDT', fee: '0' }])],
     ExchangeEnum.bitget,
   )
   assert.equal(uta.feePaid, '0')
+  const [negZero] = uc.prepareBitgetOrderMsg(
+    classicOrder([{ feeCoin: 'USDT', fee: '0' }]),
+  )
+  assert.equal(negZero.feePaid, '0')
   const [none] = uc.prepareBitgetOrderMsg(classicOrder([]))
   assert.equal(none.feePaid, undefined)
   assert.deepEqual(none.feeBreakdown, [])
