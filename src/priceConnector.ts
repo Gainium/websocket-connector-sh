@@ -115,7 +115,8 @@ const FAMILY_VARIANTS: Record<string, ExchangeEnum[]> = {
   hyperliquid: [ExchangeEnum.hyperliquid, ExchangeEnum.hyperliquidLinear],
   kraken: [ExchangeEnum.kraken, ExchangeEnum.krakenUsdm],
   coinbase: [ExchangeEnum.coinbase],
-  aster: [ExchangeEnum.asterUsdm],
+  // One worker (keyed by asterUsdm) runs both legs: perps and spot.
+  aster: [ExchangeEnum.asterUsdm, ExchangeEnum.aster],
 }
 
 /** ExchangeEnum → which Worker key in this.workers handles it. */

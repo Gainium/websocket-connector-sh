@@ -47,6 +47,8 @@ export enum ExchangeEnum {
   paperKrakenUsdm = 'paperKrakenUsdm',
   asterUsdm = 'asterUsdm',
   paperAsterUsdm = 'paperAsterUsdm',
+  aster = 'aster',
+  paperAster = 'paperAster',
 }
 
 export const mapPaperToReal = (exchange: ExchangeEnum, warn = true) => {
@@ -97,6 +99,8 @@ export const mapPaperToReal = (exchange: ExchangeEnum, warn = true) => {
       return ExchangeEnum.krakenUsdm
     case ExchangeEnum.paperAsterUsdm:
       return ExchangeEnum.asterUsdm
+    case ExchangeEnum.paperAster:
+      return ExchangeEnum.aster
     default:
       if (warn) {
         console.warn(new Date(), ` | ${exchange} is not found as paper`)

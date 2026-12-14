@@ -1,5 +1,6 @@
 /**
- * Aster perpetuals (USDⓈ-M) price + candle connector.
+ * Aster price + candle connector: perpetuals (USDⓈ-M, `asterUsdm`) and spot
+ * (`aster`), one leg per market in the same worker.
  *
  * Aster's market streams are Binance-USDⓈ-M shaped: `!ticker@arr` for all
  * tickers, `<symbol>@kline_<interval>` for candles, combined streams at
@@ -16,16 +17,22 @@
  * messages, and chunks are dialled 1 s apart. Every socket re-dials itself
  * after an unexpected close (which covers the 24 h cut).
  *
+ * Spot (`sstream` host) has the same stream names and frame shapes as perps
+ * (`!ticker@arr` full 24h tickers, `<symbol>@kline_<interval>`, combined
+ * streams), so both legs share every parser here; only the host and the
+ * exchange id differ. `ASTERENV=demo` switches both legs to the testnet.
+ *
  * Symbols whose names are not plain ASCII are dropped: the adapter filters
  * them out of exchange info in v1, so nothing can trade them, and a non-ASCII
- * Redis channel name is a hazard for every consumer.
+ * Redis channel name is a hazard for every consumer. So are the short-lived
+ * prediction markets (`…_UP_DOWN_…`), which the adapter also filters out.
  */
 import WebSocket from 'ws'
 import { ExchangeEnum, mapPaperToReal } from '../utils/common'
 import logger from '../utils/logger'
 import sleep from '../utils/sleep'
 import CommonConnector from './common'
-import { asterHosts, type AsterHosts } from '../utils/asterSign'
+import { asterHosts, asterSpotHosts, type AsterHosts } from '../utils/asterSign'
 import type { SubscribeCandlePayload, Ticker } from './types'
 
 /** Aster: max streams per connection. */
@@ -33,6 +40,19 @@ export const ASTER_STREAMS_PER_CONNECTION = 200
 
 export const isAsterAsciiSymbol = (s: unknown): s is string =>
   typeof s === 'string' && /^[\x21-\x7e]+$/.test(s)
+
+/** Short-lived prediction markets (`BTC_UP_DOWN_15M_<ts>_NUSDT`), never traded. */
+export const isAsterUpDownSymbol = (s: string) => s.includes('_UP_DOWN_')
+
+/** A symbol the streams publish: plain ASCII and not a prediction market. */
+export const isAsterStreamSymbol = (s: unknown): s is string =>
+  isAsterAsciiSymbol(s) && !isAsterUpDownSymbol(s)
+
+/** The two Aster markets this connector streams. */
+export type AsterMarketExchange = ExchangeEnum.asterUsdm | ExchangeEnum.aster
+
+export const isAsterMarket = (e: unknown): e is AsterMarketExchange =>
+  e === ExchangeEnum.asterUsdm || e === ExchangeEnum.aster
 
 type AsterTickerRaw = {
   e: string
@@ -71,7 +91,7 @@ export const asterTickersFromFrame = (frame: unknown): Ticker[] => {
     .filter(
       (d) =>
         (d?.e === '24hrTicker' || d?.e === '24hrMiniTicker') &&
-        isAsterAsciiSymbol(d.s),
+        isAsterStreamSymbol(d.s),
     )
     .map((d) => ({
       eventType: d.e,
@@ -94,7 +114,7 @@ export const asterTickersFromFrame = (frame: unknown): Ticker[] => {
 export const asterKlineFromFrame = (frame: unknown): AsterKlineRaw | null => {
   const f = frame as { stream?: string; data?: unknown } | null
   const d = (f && f.stream && f.data ? f.data : frame) as AsterKlineRaw | null
-  if (!d || d.e !== 'kline' || !d.k || !isAsterAsciiSymbol(d.s)) {
+  if (!d || d.e !== 'kline' || !d.k || !isAsterStreamSymbol(d.s)) {
     return null
   }
   return d
@@ -127,43 +147,77 @@ type Socket = {
   timer: NodeJS.Timeout | null
 }
 
+/** One market's sockets and candle dial state. */
+type Leg = {
+  exchange: AsterMarketExchange
+  /** Log prefix. */
+  label: string
+  hosts: AsterHosts
+  tickerSocket: Socket | null
+  candleSockets: Socket[]
+  candleTimer: NodeJS.Timeout | null
+  candleDialGen: number
+}
+
 class AsterConnector extends CommonConnector {
-  private hosts: AsterHosts
-  private tickerSocket: Socket | null = null
-  private candleSockets: Socket[] = []
-  private candleTimer: NodeJS.Timeout | null = null
-  private candleDialGen = 0
+  private legs: Map<AsterMarketExchange, Leg> = new Map()
   private stopped = false
 
+  /**
+   * @param hosts perps hosts (default by `ASTERENV`)
+   * @param spotHosts spot hosts (default by `ASTERENV`)
+   * @param markets which legs to run (default both)
+   */
   constructor(
     private subscribedCandlesMap: Map<ExchangeEnum, Set<string>> = new Map(),
     hosts?: AsterHosts,
+    spotHosts?: AsterHosts,
+    markets: AsterMarketExchange[] = [
+      ExchangeEnum.asterUsdm,
+      ExchangeEnum.aster,
+    ],
   ) {
     super()
-    this.hosts = hosts ?? asterHosts()
-    this.mainData = { [ExchangeEnum.asterUsdm]: this.base }
-    logger.info(
-      `Aster Worker | >🚀 Price <-> Backend stream (${this.hosts.ws})`,
-    )
+    for (const exchange of markets) {
+      const legHosts =
+        exchange === ExchangeEnum.aster
+          ? (spotHosts ?? asterSpotHosts())
+          : (hosts ?? asterHosts())
+      this.legs.set(exchange, {
+        exchange,
+        label: exchange === ExchangeEnum.aster ? 'ASTER' : 'ASTERUSDM',
+        hosts: legHosts,
+        tickerSocket: null,
+        candleSockets: [],
+        candleTimer: null,
+        candleDialGen: 0,
+      })
+      this.mainData[exchange] = this.base
+      logger.info(
+        `Aster Worker | >🚀 ${exchange} Price <-> Backend stream (${legHosts.ws})`,
+      )
+    }
   }
 
   async init() {
     this.stopped = false
-    if (!this.isCandle || this.isAll) {
-      this.openTicker()
-    }
-    if (this.isCandle || this.isAll) {
-      this.scheduleCandleDial(0)
+    for (const leg of this.legs.values()) {
+      if (!this.isCandle || this.isAll) {
+        this.openTicker(leg.exchange)
+      }
+      if (this.isCandle || this.isAll) {
+        this.scheduleCandleDial(leg.exchange, 0)
+      }
     }
   }
 
-  private openSocket(s: Socket) {
+  private openSocket(leg: Leg, s: Socket) {
     if (s.stopped || this.stopped) return
     const ws = new WebSocket(s.url)
     s.ws = ws
     ws.on('open', () =>
       logger.info(
-        `ASTERUSDM ${s.kind} opened ${s.url.slice(0, 100)}${s.url.length > 100 ? '…' : ''}`,
+        `${leg.label} ${s.kind} opened ${s.url.slice(0, 100)}${s.url.length > 100 ? '…' : ''}`,
       ),
     )
     ws.on('message', (raw: WebSocket.RawData) => {
@@ -173,19 +227,19 @@ class AsterConnector extends CommonConnector {
       } catch {
         return
       }
-      if (s.kind === 'ticker') this.onTickerFrame(frame)
-      else this.onCandleFrame(frame)
+      if (s.kind === 'ticker') this.onTickerFrame(frame, leg.exchange)
+      else this.onCandleFrame(frame, leg.exchange)
     })
     ws.on('error', (err: Error) =>
-      logger.error(`ASTERUSDM ${s.kind} error: ${err?.message ?? err}`),
+      logger.error(`${leg.label} ${s.kind} error: ${err?.message ?? err}`),
     )
     ws.on('close', (code: number) => {
       if (s.ws === ws) s.ws = null
       if (s.stopped || this.stopped) return
-      logger.info(`ASTERUSDM ${s.kind} closed (${code}), re-dialling`)
+      logger.info(`${leg.label} ${s.kind} closed (${code}), re-dialling`)
       s.timer = setTimeout(() => {
         s.timer = null
-        this.openSocket(s)
+        this.openSocket(leg, s)
       }, this.wsReconnect)
     })
   }
@@ -208,31 +262,39 @@ class AsterConnector extends CommonConnector {
     }
   }
 
-  private openTicker() {
-    this.closeSocket(this.tickerSocket)
-    this.tickerSocket = {
-      url: `${this.hosts.ws}/ws/!ticker@arr`,
+  private openTicker(exchange: AsterMarketExchange) {
+    const leg = this.legs.get(exchange)
+    if (!leg) return
+    this.closeSocket(leg.tickerSocket)
+    leg.tickerSocket = {
+      url: `${leg.hosts.ws}/ws/!ticker@arr`,
       kind: 'ticker',
       ws: null,
       stopped: false,
       timer: null,
     }
-    this.openSocket(this.tickerSocket)
+    this.openSocket(leg, leg.tickerSocket)
   }
 
-  onTickerFrame(frame: unknown) {
+  onTickerFrame(
+    frame: unknown,
+    exchange: AsterMarketExchange = ExchangeEnum.asterUsdm,
+  ) {
     const tickers = asterTickersFromFrame(frame)
     if (tickers.length) {
-      void this.cbWs(tickers, ExchangeEnum.asterUsdm)
+      void this.cbWs(tickers, exchange)
     }
   }
 
-  onCandleFrame(frame: unknown) {
+  onCandleFrame(
+    frame: unknown,
+    exchange: AsterMarketExchange = ExchangeEnum.asterUsdm,
+  ) {
     const d = asterKlineFromFrame(frame)
     if (!d) return
     // Liveness on every kline frame; publish closed candles only, as the
     // Binance branch does.
-    this.noteCandleActivity(ExchangeEnum.asterUsdm)
+    this.noteCandleActivity(exchange)
     if (!d.k.x) return
     this.cbWsTrade(
       {
@@ -249,7 +311,7 @@ class AsterConnector extends CommonConnector {
           v: `${d.k.v}`,
         },
       },
-      ExchangeEnum.asterUsdm,
+      exchange,
     )
   }
 
@@ -260,36 +322,39 @@ class AsterConnector extends CommonConnector {
   }: SubscribeCandlePayload) {
     if (!this.isCandle && !this.isAll) return
     const exchange = mapPaperToReal(_exchange, false)
-    if (exchange !== ExchangeEnum.asterUsdm || !isAsterAsciiSymbol(symbol)) {
+    if (!isAsterMarket(exchange) || !isAsterStreamSymbol(symbol)) {
       return
     }
+    if (this.legs && !this.legs.has(exchange)) return
     const room = this.getCandleRoomName(symbol, exchange, interval)
     const set = this.subscribedCandlesMap.get(exchange) ?? new Set()
     if (set.has(room)) return
     set.add(room)
     this.subscribedCandlesMap.set(exchange, set)
-    this.scheduleCandleDial()
+    this.scheduleCandleDial(exchange)
   }
 
-  /** Debounced: a burst of subscriptions becomes one re-dial. */
-  private scheduleCandleDial(delay = 5000) {
-    if (this.candleTimer) clearTimeout(this.candleTimer)
-    this.candleTimer = setTimeout(() => {
-      this.candleTimer = null
-      void this.dialCandles()
+  /** Debounced per market: a burst of subscriptions becomes one re-dial. */
+  private scheduleCandleDial(exchange: AsterMarketExchange, delay = 5000) {
+    const leg = this.legs.get(exchange)
+    if (!leg) return
+    if (leg.candleTimer) clearTimeout(leg.candleTimer)
+    leg.candleTimer = setTimeout(() => {
+      leg.candleTimer = null
+      void this.dialCandles(leg)
     }, delay)
   }
 
-  private async dialCandles() {
-    const gen = ++this.candleDialGen
-    this.candleSockets.forEach((s) => this.closeSocket(s))
-    this.candleSockets = []
+  private async dialCandles(leg: Leg) {
+    const gen = ++leg.candleDialGen
+    leg.candleSockets.forEach((s) => this.closeSocket(s))
+    leg.candleSockets = []
     const rooms = [
-      ...(this.subscribedCandlesMap.get(ExchangeEnum.asterUsdm) ?? new Set()),
+      ...(this.subscribedCandlesMap.get(leg.exchange) ?? new Set()),
     ].map((r) => this.splitCandleRoomName(r) as [string, string])
-    const urls = asterCandleStreamUrls(this.hosts.ws, rooms)
+    const urls = asterCandleStreamUrls(leg.hosts.ws, rooms)
     for (const url of urls) {
-      if (gen !== this.candleDialGen || this.stopped) return
+      if (gen !== leg.candleDialGen || this.stopped) return
       const s: Socket = {
         url,
         kind: 'candle',
@@ -297,22 +362,31 @@ class AsterConnector extends CommonConnector {
         stopped: false,
         timer: null,
       }
-      this.candleSockets.push(s)
-      this.openSocket(s)
+      leg.candleSockets.push(s)
+      this.openSocket(leg, s)
       await sleep(1000)
     }
   }
 
+  /**
+   * Price stalls are judged per market: re-dial that market's ticker. Candle
+   * and connect stalls are judged across both markets by the watchdog, so
+   * every leg's candles / tickers are re-dialled.
+   */
   protected override handleStall(
     exchange: ExchangeEnum,
     kind: 'price' | 'candle' | 'connect',
   ): boolean {
-    if (exchange !== ExchangeEnum.asterUsdm) return false
-    logger.info(`ASTERUSDM ${kind} stall: re-dialling`)
+    if (!isAsterMarket(exchange) || !this.legs.has(exchange)) return false
+    logger.info(`${this.legs.get(exchange)?.label} ${kind} stall: re-dialling`)
     if (kind === 'candle') {
-      this.scheduleCandleDial(0)
+      for (const leg of this.legs.values()) {
+        this.scheduleCandleDial(leg.exchange, 0)
+      }
+    } else if (kind === 'connect') {
+      for (const leg of this.legs.values()) this.openTicker(leg.exchange)
     } else {
-      this.openTicker()
+      this.openTicker(exchange)
     }
     return true
   }
@@ -320,12 +394,14 @@ class AsterConnector extends CommonConnector {
   stop() {
     super.stop()
     this.stopped = true
-    if (this.candleTimer) clearTimeout(this.candleTimer)
-    this.candleTimer = null
-    this.closeSocket(this.tickerSocket)
-    this.tickerSocket = null
-    this.candleSockets.forEach((s) => this.closeSocket(s))
-    this.candleSockets = []
+    for (const leg of this.legs.values()) {
+      if (leg.candleTimer) clearTimeout(leg.candleTimer)
+      leg.candleTimer = null
+      this.closeSocket(leg.tickerSocket)
+      leg.tickerSocket = null
+      leg.candleSockets.forEach((s) => this.closeSocket(s))
+      leg.candleSockets = []
+    }
   }
 }
 

@@ -1,0 +1,540 @@
+/**
+ * Aster spot streams: hosts, price/candle channels for the `aster` leg next
+ * to `asterUsdm`, the spot listenKey stream and spot report normalisation.
+ *
+ * Run: `npm test` (node:test via ts-node/register, transpile-only).
+ *
+ * Fixtures:
+ * - `fixtures/aster/spot-ws-market-frames.json`: real testnet captures from
+ *   `sstream` (`!ticker@arr` ASTERUSDT/BTCUSDT rows, an open and a closed
+ *   `asterusdt@kline_1m` combined-stream frame).
+ * - `fixtures/aster/spot-userStream-account.json`: the two
+ *   `outboundAccountPosition` frames a real spot listenKey stream delivered
+ *   for a 1 USDT perps → spot → perps transfer.
+ * - The `executionReport` frames below follow the field list of Aster's spot
+ *   user-stream docs (no `C`; `ap`, `ot` extra), not a capture.
+ *
+ * Nothing here opens a socket or reaches Redis or Aster.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'events'
+import fs from 'fs'
+import path from 'path'
+import {
+  asterHosts,
+  asterSignedRequest,
+  asterSpotHosts,
+} from '../src/utils/asterSign'
+import { AsterUserStream, convertAsterSpot } from '../src/utils/asterUserStream'
+import UserConnector from '../src/userStream'
+import AsterConnector, {
+  asterCandleStreamUrls,
+  asterKlineFromFrame,
+  asterTickersFromFrame,
+  isAsterStreamSymbol,
+} from '../src/price/aster'
+import { ExchangeEnum, mapPaperToReal } from '../src/utils/common'
+
+const fixture = (name: string) =>
+  JSON.parse(
+    fs.readFileSync(path.join(__dirname, 'fixtures', 'aster', name), 'utf8'),
+  )
+const market = fixture('spot-ws-market-frames.json')
+const accountFrames: any[] = fixture('spot-userStream-account.json')
+
+/** Throwaway key (never funded), the same vector as the perps tests. */
+const PK = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'
+const ADDRESS = '0x2c7536e3605d9c16a7a3d7b1898e529396a65c23'
+
+// ---- ids + hosts ------------------------------------------------------------
+
+test('spot ids: aster / paperAster, paper maps to the real feed', () => {
+  assert.equal(ExchangeEnum.aster, 'aster')
+  assert.equal(ExchangeEnum.paperAster, 'paperAster')
+  assert.equal(mapPaperToReal(ExchangeEnum.paperAster), ExchangeEnum.aster)
+  // Perps unchanged.
+  assert.equal(
+    mapPaperToReal(ExchangeEnum.paperAsterUsdm),
+    ExchangeEnum.asterUsdm,
+  )
+})
+
+test('spot hosts: sapi / sstream, same chain ids and env switch as perps', () => {
+  assert.deepEqual(asterSpotHosts(true), {
+    rest: 'https://sapi.asterdex-testnet.com',
+    ws: 'wss://sstream.asterdex-testnet.com',
+    chainId: 714,
+    testnet: true,
+  })
+  assert.deepEqual(asterSpotHosts(false), {
+    rest: 'https://sapi.asterdex.com',
+    ws: 'wss://sstream.asterdex.com',
+    chainId: 1666,
+    testnet: false,
+  })
+  assert.equal(asterSpotHosts(true).chainId, asterHosts(true).chainId)
+})
+
+test('signed GET sends no form Content-Type (sapi refuses it); POST does', async () => {
+  const seen: { method: string; headers?: Record<string, string> }[] = []
+  const fetchImpl = (async (_url: string, init: any) => {
+    seen.push({ method: init.method, headers: init.headers })
+    return { ok: true, status: 200, text: async () => '{}' }
+  }) as unknown as typeof fetch
+  const creds = { user: '0xUser', signerKey: PK }
+  await asterSignedRequest(
+    'GET',
+    '/api/v3/account',
+    {},
+    creds,
+    asterSpotHosts(true),
+    fetchImpl,
+  )
+  await asterSignedRequest(
+    'POST',
+    '/api/v3/listenKey',
+    {},
+    creds,
+    asterSpotHosts(true),
+    fetchImpl,
+  )
+  assert.equal(seen[0].headers, undefined)
+  assert.equal(
+    seen[1].headers?.['Content-Type'],
+    'application/x-www-form-urlencoded',
+  )
+})
+
+// ---- price / candles --------------------------------------------------------
+
+/** A connector with both legs and no sockets, timers or Redis. */
+function fakeConnector(markets = [ExchangeEnum.asterUsdm, ExchangeEnum.aster]) {
+  const published: { channel: string; msg: any }[] = []
+  const self: any = Object.create(AsterConnector.prototype)
+  const legs = new Map()
+  for (const exchange of markets) {
+    legs.set(exchange, {
+      exchange,
+      label: exchange,
+      hosts:
+        exchange === ExchangeEnum.aster
+          ? asterSpotHosts(true)
+          : asterHosts(true),
+      tickerSocket: null,
+      candleSockets: [],
+      candleTimer: null,
+      candleDialGen: 0,
+    })
+  }
+  Object.assign(self, {
+    legs,
+    mainData: Object.fromEntries(
+      markets.map((m) => [
+        m,
+        { lastData: 0, lastDataTrade: 0, connectTime: 0 },
+      ]),
+    ),
+    targetedRestarts: new Map(),
+    tickerTail: new Map(),
+    tickerYieldEvery: 200,
+    isCandle: true,
+    isAll: true,
+    subscribedCandlesMap: new Map(),
+    redis: {
+      publish: (channel: string, msg: string) => {
+        published.push({ channel, msg: JSON.parse(msg) })
+      },
+    },
+  })
+  return { self, published }
+}
+
+test('prediction markets and non-ASCII symbols are never stream symbols', () => {
+  assert.equal(isAsterStreamSymbol('ASTERUSDT'), true)
+  assert.equal(isAsterStreamSymbol('BTC_UP_DOWN_15M_1797277500_NUSDT'), false)
+  assert.equal(isAsterStreamSymbol('ETH_UP_DOWN_5M_1797277500_NUSDT'), false)
+  assert.equal(isAsterStreamSymbol('龙虾USDT'), false)
+  assert.equal(isAsterStreamSymbol(undefined), false)
+})
+
+test('captured spot ticker frame → trade@{symbol}@aster; prediction markets dropped', async () => {
+  const { self, published } = fakeConnector()
+  const frame = [
+    ...market.ticker,
+    { ...market.ticker[0], s: 'BTC_UP_DOWN_15M_1797277500_NUSDT' },
+  ]
+  self.onTickerFrame(frame, ExchangeEnum.aster)
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(
+    published.map((p) => p.channel),
+    ['trade@ASTERUSDT@aster', 'trade@BTCUSDT@aster'],
+  )
+  const aster = published[0].msg
+  assert.equal(aster.exchange, 'aster')
+  assert.equal(aster.symbol, 'ASTERUSDT')
+  assert.equal(aster.price, Number(market.ticker[0].c))
+  assert.ok(self.mainData.aster.lastData > 0, 'spot liveness recorded')
+  assert.equal(self.mainData.asterUsdm.lastData, 0, 'perps untouched')
+  assert.equal(asterTickersFromFrame(frame).length, 2)
+})
+
+test('captured closed spot kline → ASTERUSDT@aster@1mCandle; open kline is liveness only', () => {
+  const { self, published } = fakeConnector()
+  self.onCandleFrame(market.klineOpen, ExchangeEnum.aster)
+  assert.equal(published.length, 0)
+  assert.ok(self.mainData.aster.lastDataTrade > 0)
+  assert.equal(self.mainData.asterUsdm.lastDataTrade, 0)
+
+  const seen: any[] = []
+  const origTrade = self.cbWsTrade
+  self.cbWsTrade = (trade: any, exchange: string) => {
+    seen.push({ trade, exchange })
+    return origTrade.call(self, trade, exchange)
+  }
+  self.onCandleFrame(market.klineClosed, ExchangeEnum.aster)
+  const k = market.klineClosed.data.k
+  assert.equal(published.length, 1)
+  assert.equal(published[0].channel, 'ASTERUSDT@aster@1mCandle')
+  assert.deepEqual(
+    { ...published[0].msg, uniqueMessageId: undefined },
+    {
+      start: k.t,
+      open: k.o,
+      high: k.h,
+      low: k.l,
+      close: k.c,
+      volume: k.v,
+      uniqueMessageId: undefined,
+    },
+  )
+  // archive/preload.ts keys on (exchange, trade.s, trade.k.i): the spot
+  // connector's getCandles serves `aster` + the native symbol.
+  assert.equal(seen[0].exchange, 'aster')
+  assert.equal(seen[0].trade.s, 'ASTERUSDT')
+  assert.equal(seen[0].trade.k.i, '1m')
+
+  const upDown = JSON.parse(JSON.stringify(market.klineClosed))
+  upDown.data.s = upDown.data.k.s = 'BTC_UP_DOWN_5M_1797277500_NUSDT'
+  assert.equal(asterKlineFromFrame(upDown), null)
+})
+
+test('candle subscriptions: spot and perps keep separate sets; paper maps to real', () => {
+  const { self } = fakeConnector()
+  const dials: string[] = []
+  self.scheduleCandleDial = (exchange: string) => dials.push(exchange)
+  const sub = (symbol: string, exchange: ExchangeEnum) =>
+    self.subscribeCandleCb({ symbol, exchange, interval: '1m' })
+  sub('ASTERUSDT', ExchangeEnum.paperAster)
+  sub('ASTERUSDT', ExchangeEnum.aster) // duplicate
+  sub('BTC_UP_DOWN_15M_1797277500_NUSDT', ExchangeEnum.aster)
+  sub('BTCUSDT', ExchangeEnum.asterUsdm)
+  sub('BTCUSDT', ExchangeEnum.binance)
+  assert.deepEqual(
+    [...self.subscribedCandlesMap.get(ExchangeEnum.aster)],
+    ['ASTERUSDT@aster@1mCandle'],
+  )
+  assert.deepEqual(
+    [...self.subscribedCandlesMap.get(ExchangeEnum.asterUsdm)],
+    ['BTCUSDT@asterUsdm@1mCandle'],
+  )
+  assert.deepEqual(dials, ['aster', 'asterUsdm'])
+
+  // A connector running only the perps leg ignores spot subscriptions.
+  const perpsOnly = fakeConnector([ExchangeEnum.asterUsdm]).self
+  perpsOnly.scheduleCandleDial = () => assert.fail('no spot leg to dial')
+  perpsOnly.subscribeCandleCb({
+    symbol: 'ASTERUSDT',
+    exchange: ExchangeEnum.aster,
+    interval: '1m',
+  })
+  assert.equal(
+    perpsOnly.subscribedCandlesMap.get(ExchangeEnum.aster),
+    undefined,
+  )
+})
+
+test('each leg dials its own host: spot candles on sstream, perps on fstream', async () => {
+  const { self } = fakeConnector()
+  const opened: { leg: string; url: string; kind: string }[] = []
+  self.openSocket = (leg: any, s: any) =>
+    opened.push({ leg: leg.exchange, url: s.url, kind: s.kind })
+  self.subscribedCandlesMap.set(
+    ExchangeEnum.aster,
+    new Set(['ASTERUSDT@aster@1mCandle', 'BTCUSDT@aster@5mCandle']),
+  )
+  self.subscribedCandlesMap.set(
+    ExchangeEnum.asterUsdm,
+    new Set(['BTCUSDT@asterUsdm@1mCandle']),
+  )
+  await Promise.all([
+    self.dialCandles(self.legs.get(ExchangeEnum.aster)),
+    self.dialCandles(self.legs.get(ExchangeEnum.asterUsdm)),
+  ])
+  self.openTicker(ExchangeEnum.aster)
+  assert.deepEqual(opened, [
+    {
+      leg: 'aster',
+      url: 'wss://sstream.asterdex-testnet.com/stream?streams=asterusdt@kline_1m/btcusdt@kline_5m',
+      kind: 'candle',
+    },
+    {
+      leg: 'asterUsdm',
+      url: 'wss://fstream.asterdex-testnet.com/stream?streams=btcusdt@kline_1m',
+      kind: 'candle',
+    },
+    {
+      leg: 'aster',
+      url: 'wss://sstream.asterdex-testnet.com/ws/!ticker@arr',
+      kind: 'ticker',
+    },
+  ])
+  assert.equal(
+    asterCandleStreamUrls('wss://sstream.asterdex.com', [
+      ['ASTERUSDT', '1h'],
+    ])[0],
+    'wss://sstream.asterdex.com/stream?streams=asterusdt@kline_1h',
+  )
+})
+
+test('stalls: a spot price stall re-dials only the spot ticker; a candle stall re-dials both legs', () => {
+  const { self } = fakeConnector()
+  const tickers: string[] = []
+  const candles: string[] = []
+  self.openTicker = (e: string) => tickers.push(e)
+  self.scheduleCandleDial = (e: string, delay: number) => {
+    assert.equal(delay, 0)
+    candles.push(e)
+  }
+  assert.equal(self.handleStall(ExchangeEnum.aster, 'price'), true)
+  assert.deepEqual(tickers, ['aster'])
+  assert.equal(self.handleStall(ExchangeEnum.asterUsdm, 'candle'), true)
+  assert.deepEqual(candles.sort(), ['aster', 'asterUsdm'])
+  assert.equal(self.handleStall(ExchangeEnum.binance, 'price'), false)
+})
+
+// ---- user stream ------------------------------------------------------------
+
+/** Aster spot `executionReport` per the venue's docs: no `C`, extra `ap`/`ot`. */
+const report = (over: Record<string, unknown> = {}) => ({
+  e: 'executionReport',
+  E: 1797278200000,
+  s: 'ASTERUSDT',
+  c: 'D-BO-abc123',
+  S: 'BUY',
+  o: 'LIMIT',
+  f: 'GTC',
+  q: '20.00',
+  p: '0.30000',
+  ap: '0',
+  P: '0',
+  x: 'NEW',
+  X: 'NEW',
+  i: 27,
+  l: '0',
+  z: '0',
+  L: '0',
+  n: '0',
+  N: null,
+  T: 1797278200000,
+  t: -1,
+  m: false,
+  ot: 'LIMIT',
+  O: 1797278200000,
+  Z: '0',
+  Y: '0',
+  Q: '0',
+  ...over,
+})
+
+test('spot executionReport → Binance spot report; CANCELED carries the client id the engine reads', () => {
+  const placed = convertAsterSpot(report()) as any
+  assert.equal(placed.eventType, 'executionReport')
+  assert.equal(placed.symbol, 'ASTERUSDT')
+  assert.equal(placed.newClientOrderId, 'D-BO-abc123')
+  assert.equal(placed.orderStatus, 'NEW')
+  assert.equal(placed.orderId, 27)
+  assert.equal(placed.price, '0.30000')
+  assert.equal(placed.quantity, '20.00')
+
+  // main-app getOrderStatus(): CANCELED → originalClientOrderId.
+  const cancelled = convertAsterSpot(report({ x: 'CANCELED', X: 'CANCELED' }))
+  assert.equal((cancelled as any).originalClientOrderId, 'D-BO-abc123')
+  // A `C` the venue may send one day wins, as on Binance.
+  const withC = convertAsterSpot(
+    report({ x: 'CANCELED', X: 'CANCELED', c: 'cancel-req', C: 'D-BO-abc123' }),
+  )
+  assert.equal((withC as any).originalClientOrderId, 'D-BO-abc123')
+  assert.equal((withC as any).newClientOrderId, 'cancel-req')
+})
+
+test('spot fill keeps the venue fee and its ASTER asset untouched', () => {
+  const fill = convertAsterSpot(
+    report({
+      o: 'MARKET',
+      ot: 'MARKET',
+      x: 'TRADE',
+      X: 'FILLED',
+      l: '20.00',
+      z: '20.00',
+      L: '0.38512',
+      ap: '0.38512',
+      n: '0.00412',
+      N: 'ASTER',
+      t: 9001,
+      Z: '7.70240',
+      Y: '7.70240',
+    }),
+  ) as any
+  assert.equal(fill.orderStatus, 'FILLED')
+  assert.equal(fill.executionType, 'TRADE')
+  assert.equal(fill.totalTradeQuantity, '20.00')
+  assert.equal(fill.lastTradeQuantity, '20.00')
+  assert.equal(fill.priceLastTrade, '0.38512')
+  assert.equal(fill.commission, '0.00412')
+  assert.equal(fill.commissionAsset, 'ASTER')
+  assert.equal(fill.totalQuoteTradeQuantity, '7.70240')
+  assert.equal(fill.tradeId, 9001)
+})
+
+test('captured outboundAccountPosition frames normalise to balances', () => {
+  const [inbound, outbound] = accountFrames.map(
+    (f) => convertAsterSpot(f) as any,
+  )
+  assert.equal(inbound.eventType, 'outboundAccountPosition')
+  assert.deepEqual(inbound.balances, [
+    { asset: 'USDT', free: '51', locked: '0' },
+  ])
+  assert.deepEqual(outbound.balances, [
+    { asset: 'USDT', free: '50', locked: '0' },
+  ])
+  assert.equal(inbound.eventTime, accountFrames[0].E)
+  // A frame without `u` falls back to `T`.
+  const { u: _u, ...noU } = accountFrames[0]
+  assert.equal((convertAsterSpot(noU) as any).lastAccountUpdate, noU.T)
+  assert.equal(convertAsterSpot({ e: 'somethingElse' }), null)
+  assert.equal(convertAsterSpot(null), null)
+})
+
+class FakeSocket extends EventEmitter {
+  closed = false
+  constructor(public url: string) {
+    super()
+    setImmediate(() => this.emit('open'))
+  }
+  ping() {
+    setImmediate(() => this.emit('pong'))
+  }
+  close() {
+    if (this.closed) return
+    this.closed = true
+    setImmediate(() => this.emit('close', 1000))
+  }
+  terminate() {
+    this.close()
+  }
+}
+
+test('AsterUserStream spot: signed POST/PUT /api/v3/listenKey on sapi, socket on sstream', async () => {
+  const calls: { method: string; url: string }[] = []
+  const fetchImpl = (async (url: string, init: { method: string }) => {
+    calls.push({ method: init.method, url })
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify(init.method === 'POST' ? { listenKey: 'spot-key' } : {}),
+    }
+  }) as unknown as typeof fetch
+  const sockets: FakeSocket[] = []
+  const stream = new AsterUserStream({
+    market: 'spot',
+    creds: { user: '0xUser', signerKey: PK },
+    hosts: asterSpotHosts(true),
+    fetchImpl,
+    createSocket: (url) => {
+      const s = new FakeSocket(url)
+      sockets.push(s)
+      return s as any
+    },
+  })
+  await stream.start()
+  assert.equal(sockets[0].url, 'wss://sstream.asterdex-testnet.com/ws/spot-key')
+  const post = new URL(calls[0].url)
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(post.origin, 'https://sapi.asterdex-testnet.com')
+  assert.equal(post.pathname, '/api/v3/listenKey')
+  assert.equal(post.searchParams.get('user'), '0xUser')
+  assert.equal(post.searchParams.get('signer'), ADDRESS)
+  assert.match(post.searchParams.get('signature') ?? '', /^0x[0-9a-f]{130}$/)
+  await stream.keepalive()
+  assert.equal(calls[1].method, 'PUT')
+  assert.equal(new URL(calls[1].url).pathname, '/api/v3/listenKey')
+  stream.stop()
+  assert.equal(sockets[0].closed, true)
+
+  // Perps default unchanged.
+  const perps = new AsterUserStream({
+    creds: { user: '0xUser', signerKey: PK },
+  }) as any
+  assert.equal(perps.listenKeyPath, '/fapi/v3/listenKey')
+})
+
+test('UserConnector aster branch: opens a spot AsterUserStream and relays spot reports', async () => {
+  const proto = AsterUserStream.prototype as any
+  const origStart = proto.start
+  const origStop = proto.stop
+  const started: any[] = []
+  let stopped = 0
+  proto.start = async function () {
+    started.push(this)
+  }
+  proto.stop = function () {
+    stopped++
+  }
+  try {
+    const uc = new UserConnector(true) as any
+    const relayed: any[] = []
+    uc.userStreamEvent = (_id: string, m: any) => m && relayed.push(m)
+    uc.paceAfterOpen = async () => undefined
+    await uc.openStreamCallback(
+      {
+        userId: 'u1',
+        api: {
+          provider: ExchangeEnum.aster,
+          key: '0xUser',
+          secret: PK,
+          passphrase: ADDRESS,
+        },
+      },
+      'room-aster-spot',
+    )
+    const instance = started[0]
+    assert.ok(instance, 'AsterUserStream was started')
+    assert.equal(instance.opts.market, 'spot')
+    assert.equal(instance.listenKeyPath, '/api/v3/listenKey')
+    assert.deepEqual(instance.opts.creds, {
+      user: '0xUser',
+      signer: ADDRESS,
+      signerKey: PK,
+    })
+    assert.equal(uc.subscribersMap.get('room-aster-spot'), 1)
+    instance.emit('message', report())
+    instance.emit('message', report({ x: 'CANCELED', X: 'CANCELED' }))
+    instance.emit('message', accountFrames[0])
+    assert.deepEqual(
+      relayed.map((r) => r.eventType + ':' + (r.orderStatus ?? '')),
+      [
+        'executionReport:NEW',
+        'executionReport:CANCELED',
+        'outboundAccountPosition:',
+      ],
+    )
+    assert.equal(relayed[1].originalClientOrderId, 'D-BO-abc123')
+    uc.closeStreamCallback('room-aster-spot')
+    assert.equal(stopped, 1)
+  } finally {
+    proto.start = origStart
+    proto.stop = origStop
+  }
+})

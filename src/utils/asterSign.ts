@@ -58,6 +58,25 @@ export const asterHosts = (testnet = isAsterTestnet()): AsterHosts =>
         testnet: false,
       }
 
+/**
+ * Aster spot: `sapi` REST (`/api/v3/*`) and `sstream` WebSocket. Signed spot
+ * calls use the same agent `Message{msg}` signature and chain id as futures.
+ */
+export const asterSpotHosts = (testnet = isAsterTestnet()): AsterHosts =>
+  testnet
+    ? {
+        rest: 'https://sapi.asterdex-testnet.com',
+        ws: 'wss://sstream.asterdex-testnet.com',
+        chainId: ASTER_TESTNET_CHAIN_ID,
+        testnet: true,
+      }
+    : {
+        rest: 'https://sapi.asterdex.com',
+        ws: 'wss://sstream.asterdex.com',
+        chainId: ASTER_MAINNET_CHAIN_ID,
+        testnet: false,
+      }
+
 const utf8 = (s: string) => new TextEncoder().encode(s)
 const hexToBytes = (hex: string) => secp.etc.hexToBytes(hex.replace(/^0x/, ''))
 const bytesToHex = (b: Uint8Array) => secp.etc.bytesToHex(b)
@@ -225,7 +244,11 @@ export const asterSignedRequest = async <T = unknown>(
     const q = signAsterQuery(creds, params, hosts.chainId)
     const res = await fetchImpl(`${hosts.rest}${path}?${q}`, {
       method,
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      // Spot (sapi) refuses a GET that declares a form body; the parameters
+      // are always in the query string anyway.
+      ...(method === 'GET'
+        ? {}
+        : { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }),
       // A hung request must fail, not hold the caller's open/keepalive.
       signal: AbortSignal.timeout(timeoutMs),
     })

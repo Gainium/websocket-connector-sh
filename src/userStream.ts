@@ -157,6 +157,7 @@ import {
 import { netFeeLines, signedFeeCost } from './utils/feeCost'
 import {
   AsterUserStream,
+  convertAsterSpot,
   type AsterStreamException,
 } from './utils/asterUserStream'
 import { isAsterAuthReject, type AsterRestError } from './utils/asterSign'
@@ -187,6 +188,7 @@ export type PaperExchangeType =
   | ExchangeEnum.paperKraken
   | ExchangeEnum.paperKrakenUsdm
   | ExchangeEnum.paperAsterUsdm
+  | ExchangeEnum.paperAster
 
 export const paperExchanges = [
   ExchangeEnum.paperFtx,
@@ -212,6 +214,7 @@ export const paperExchanges = [
   ExchangeEnum.paperKraken,
   ExchangeEnum.paperKrakenUsdm,
   ExchangeEnum.paperAsterUsdm,
+  ExchangeEnum.paperAster,
 ]
 
 export enum BybitHost {
@@ -4158,13 +4161,19 @@ class UserConnector {
           )
         }
       }
-      if (api.provider === ExchangeEnum.asterUsdm) {
-        // Aster: Binance-USDⓈ-M frames over a listenKey stream, but the key
-        // is created and kept alive by agent-signed v3 calls, so the vendor
-        // Binance client (HMAC) cannot be used. `api.key` = main wallet,
-        // `api.secret` = agent private key, `api.passphrase` = agent address
-        // (optional, derived from the key when absent).
+      if (
+        api.provider === ExchangeEnum.asterUsdm ||
+        api.provider === ExchangeEnum.aster
+      ) {
+        // Aster: Binance-shaped frames over a listenKey stream (USDⓈ-M for
+        // perps, spot `executionReport`/`outboundAccountPosition` for spot),
+        // but the key is created and kept alive by agent-signed v3 calls, so
+        // the vendor Binance client (HMAC) cannot be used. `api.key` = main
+        // wallet, `api.secret` = agent private key, `api.passphrase` = agent
+        // address (optional, derived from the key when absent).
+        const asterSpot = api.provider === ExchangeEnum.aster
         const stream = new AsterUserStream({
+          market: asterSpot ? 'spot' : 'futures',
           creds: {
             user: api.key,
             signer: api.passphrase || undefined,
@@ -4203,7 +4212,12 @@ class UserConnector {
         }
         let opened = false
         stream.on('message', (data: unknown) => {
-          this.userStreamEvent(id, convertFutures(data) as UserDataStreamEvent)
+          this.userStreamEvent(
+            id,
+            (asterSpot
+              ? convertAsterSpot(data)
+              : convertFutures(data)) as UserDataStreamEvent,
+          )
         })
         stream.on('open', () =>
           this.logger(`${id} connection opened ${api.provider}`),

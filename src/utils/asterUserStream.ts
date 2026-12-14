@@ -1,7 +1,12 @@
 /**
- * Aster futures user data stream (listenKey), Binance-USDⓈ-M shaped.
+ * Aster user data stream (listenKey): futures (Binance-USDⓈ-M shaped) or spot
+ * (Binance spot shaped, `market: 'spot'`).
  *
- * Lifecycle:
+ * Spot differs only in where the key lives: `POST|PUT /api/v3/listenKey` on
+ * `sapi…` (same agent signature) and the socket on `sstream…/ws/<key>`, which
+ * delivers `executionReport` and `outboundAccountPosition`.
+ *
+ * Lifecycle (futures paths shown):
  * - `POST /fapi/v3/listenKey` (agent-signed, see `asterSign.ts`) → a key valid
  *   for 60 minutes; an account with an active key gets the same key back.
  * - `wss://fstream…/ws/<listenKey>` delivers `ORDER_TRADE_UPDATE`,
@@ -23,17 +28,21 @@
 import EventEmitter from 'events'
 import WebSocket from 'ws'
 import { parseBinanceWsFrame } from '../binance-custom/losslessOrderId'
+import { convert } from './binance'
 import {
   AsterCredentials,
   AsterHosts,
   AsterRestError,
   asterHosts,
   asterSignedRequest,
+  asterSpotHosts,
   isAsterAuthReject,
 } from './asterSign'
 
 export type AsterUserStreamOptions = {
   creds: AsterCredentials
+  /** `futures` (default) or `spot`: picks the listenKey path and hosts. */
+  market?: 'futures' | 'spot'
   hosts?: AsterHosts
   keepaliveMs?: number
   reconnectMs?: number
@@ -58,9 +67,11 @@ export type AsterStreamException = {
 }
 
 const LISTEN_KEY_PATH = '/fapi/v3/listenKey'
+const SPOT_LISTEN_KEY_PATH = '/api/v3/listenKey'
 
 export class AsterUserStream extends EventEmitter {
   private hosts: AsterHosts
+  private listenKeyPath: string
   private keepaliveMs: number
   private reconnectMs: number
   private maxReconnectMs: number
@@ -79,7 +90,9 @@ export class AsterUserStream extends EventEmitter {
 
   constructor(private opts: AsterUserStreamOptions) {
     super()
-    this.hosts = opts.hosts ?? asterHosts()
+    const spot = opts.market === 'spot'
+    this.hosts = opts.hosts ?? (spot ? asterSpotHosts() : asterHosts())
+    this.listenKeyPath = spot ? SPOT_LISTEN_KEY_PATH : LISTEN_KEY_PATH
     this.keepaliveMs = opts.keepaliveMs ?? 30 * 60 * 1000
     this.reconnectMs = opts.reconnectMs ?? 3500
     this.maxReconnectMs = opts.maxReconnectMs ?? 60 * 1000
@@ -95,7 +108,7 @@ export class AsterUserStream extends EventEmitter {
   private request<T>(method: 'POST' | 'PUT', params = {}) {
     return asterSignedRequest<T>(
       method,
-      LISTEN_KEY_PATH,
+      this.listenKeyPath,
       params,
       this.opts.creds,
       this.hosts,
@@ -385,6 +398,30 @@ export class AsterUserStream extends EventEmitter {
       }
     }
   }
+}
+
+/**
+ * One Aster spot user-stream frame → the Binance spot report the bot engine
+ * reads (`executionReport`, `outboundAccountPosition`), or null.
+ *
+ * Aster's spot `executionReport` has no `C` (original client order id); its
+ * `c` is the order's own client id on every state, cancels included. The
+ * engine identifies a CANCELED report by `originalClientOrderId`, so it is
+ * filled from `c` when `C` is absent. `outboundAccountPosition` carries `T`
+ * instead of Binance's `u`. The fee (`n`/`N`) is passed through as given: a
+ * fee charged in ASTER keeps its asset.
+ */
+export const convertAsterSpot = (data: any) => {
+  if (!data || typeof data !== 'object') return null
+  const out = convert(data) as Record<string, unknown> | null
+  if (!out) return null
+  if (data.e === 'executionReport') {
+    out.originalClientOrderId = data.C ? data.C : (data.c ?? '')
+  }
+  if (data.e === 'outboundAccountPosition' && out.lastAccountUpdate == null) {
+    out.lastAccountUpdate = data.T
+  }
+  return out
 }
 
 export default AsterUserStream
