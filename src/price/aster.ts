@@ -24,8 +24,11 @@
  *
  * Symbols whose names are not plain ASCII are dropped: the adapter filters
  * them out of exchange info in v1, so nothing can trade them, and a non-ASCII
- * Redis channel name is a hazard for every consumer. So are the short-lived
- * prediction markets (`…_UP_DOWN_…`), which the adapter also filters out.
+ * Redis channel name is a hazard for every consumer. On the spot leg any
+ * symbol containing `_` is dropped as well: those are short-lived event and
+ * prediction markets (`BTC_UP_DOWN_15M_<ts>_NUSDT`, `EVENT4_<TEAM>_WIN_Y`)
+ * that the adapter filters out of spot exchange info. Perps keep the ASCII
+ * rule only.
  */
 import WebSocket from 'ws'
 import { ExchangeEnum, mapPaperToReal } from '../utils/common'
@@ -41,12 +44,15 @@ export const ASTER_STREAMS_PER_CONNECTION = 200
 export const isAsterAsciiSymbol = (s: unknown): s is string =>
   typeof s === 'string' && /^[\x21-\x7e]+$/.test(s)
 
-/** Short-lived prediction markets (`BTC_UP_DOWN_15M_<ts>_NUSDT`), never traded. */
-export const isAsterUpDownSymbol = (s: string) => s.includes('_UP_DOWN_')
-
-/** A symbol the streams publish: plain ASCII and not a prediction market. */
-export const isAsterStreamSymbol = (s: unknown): s is string =>
-  isAsterAsciiSymbol(s) && !isAsterUpDownSymbol(s)
+/**
+ * A symbol the given market's stream publishes: plain ASCII on both legs, and
+ * on spot no `_` (event / prediction markets, never traded).
+ */
+export const isAsterStreamSymbol = (
+  s: unknown,
+  exchange: ExchangeEnum = ExchangeEnum.asterUsdm,
+): s is string =>
+  isAsterAsciiSymbol(s) && (exchange !== ExchangeEnum.aster || !s.includes('_'))
 
 /** The two Aster markets this connector streams. */
 export type AsterMarketExchange = ExchangeEnum.asterUsdm | ExchangeEnum.aster
@@ -85,13 +91,16 @@ type AsterKlineRaw = {
 }
 
 /** `!ticker@arr` frame → the shared `Ticker` shape (ASCII symbols only). */
-export const asterTickersFromFrame = (frame: unknown): Ticker[] => {
+export const asterTickersFromFrame = (
+  frame: unknown,
+  exchange: ExchangeEnum = ExchangeEnum.asterUsdm,
+): Ticker[] => {
   if (!Array.isArray(frame)) return []
   return (frame as AsterTickerRaw[])
     .filter(
       (d) =>
         (d?.e === '24hrTicker' || d?.e === '24hrMiniTicker') &&
-        isAsterStreamSymbol(d.s),
+        isAsterStreamSymbol(d.s, exchange),
     )
     .map((d) => ({
       eventType: d.e,
@@ -111,10 +120,13 @@ export const asterTickersFromFrame = (frame: unknown): Ticker[] => {
 }
 
 /** A combined-stream or raw kline frame → its kline payload, if any. */
-export const asterKlineFromFrame = (frame: unknown): AsterKlineRaw | null => {
+export const asterKlineFromFrame = (
+  frame: unknown,
+  exchange: ExchangeEnum = ExchangeEnum.asterUsdm,
+): AsterKlineRaw | null => {
   const f = frame as { stream?: string; data?: unknown } | null
   const d = (f && f.stream && f.data ? f.data : frame) as AsterKlineRaw | null
-  if (!d || d.e !== 'kline' || !d.k || !isAsterStreamSymbol(d.s)) {
+  if (!d || d.e !== 'kline' || !d.k || !isAsterStreamSymbol(d.s, exchange)) {
     return null
   }
   return d
@@ -280,7 +292,7 @@ class AsterConnector extends CommonConnector {
     frame: unknown,
     exchange: AsterMarketExchange = ExchangeEnum.asterUsdm,
   ) {
-    const tickers = asterTickersFromFrame(frame)
+    const tickers = asterTickersFromFrame(frame, exchange)
     if (tickers.length) {
       void this.cbWs(tickers, exchange)
     }
@@ -290,7 +302,7 @@ class AsterConnector extends CommonConnector {
     frame: unknown,
     exchange: AsterMarketExchange = ExchangeEnum.asterUsdm,
   ) {
-    const d = asterKlineFromFrame(frame)
+    const d = asterKlineFromFrame(frame, exchange)
     if (!d) return
     // Liveness on every kline frame; publish closed candles only, as the
     // Binance branch does.
@@ -322,7 +334,7 @@ class AsterConnector extends CommonConnector {
   }: SubscribeCandlePayload) {
     if (!this.isCandle && !this.isAll) return
     const exchange = mapPaperToReal(_exchange, false)
-    if (!isAsterMarket(exchange) || !isAsterStreamSymbol(symbol)) {
+    if (!isAsterMarket(exchange) || !isAsterStreamSymbol(symbol, exchange)) {
       return
     }
     if (this.legs && !this.legs.has(exchange)) return

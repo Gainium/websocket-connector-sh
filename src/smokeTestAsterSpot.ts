@@ -181,12 +181,12 @@ async function main() {
   )
   const stray = spotChannels.filter(
     (c) =>
-      c.includes('_UP_DOWN_') ||
+      c.includes('_') ||
       (!/^trade@[\x21-\x7e]+@aster$/.test(c) &&
         !/^[\x21-\x7e]+@aster@\w+Candle$/.test(c)),
   )
   check(
-    'no off-pattern / prediction-market spot channels',
+    'no off-pattern / event-market spot channels',
     stray.length === 0,
     stray.join(',') || `none (${spotChannels.length} spot channels)`,
   )

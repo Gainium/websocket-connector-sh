@@ -157,19 +157,29 @@ function fakeConnector(markets = [ExchangeEnum.asterUsdm, ExchangeEnum.aster]) {
   return { self, published }
 }
 
-test('prediction markets and non-ASCII symbols are never stream symbols', () => {
-  assert.equal(isAsterStreamSymbol('ASTERUSDT'), true)
-  assert.equal(isAsterStreamSymbol('BTC_UP_DOWN_15M_1797277500_NUSDT'), false)
-  assert.equal(isAsterStreamSymbol('ETH_UP_DOWN_5M_1797277500_NUSDT'), false)
-  assert.equal(isAsterStreamSymbol('龙虾USDT'), false)
-  assert.equal(isAsterStreamSymbol(undefined), false)
+test('spot drops any symbol with `_` (event / prediction markets) and non-ASCII; perps ASCII only', () => {
+  const spot = ExchangeEnum.aster
+  assert.equal(isAsterStreamSymbol('ASTERUSDT', spot), true)
+  assert.equal(
+    isAsterStreamSymbol('BTC_UP_DOWN_15M_1797277500_NUSDT', spot),
+    false,
+  )
+  assert.equal(isAsterStreamSymbol('EVENT4_ARG_WIN_Y', spot), false)
+  assert.equal(isAsterStreamSymbol('EVENT4_ARG_WIN_N', spot), false)
+  assert.equal(isAsterStreamSymbol('龙虾USDT', spot), false)
+  assert.equal(isAsterStreamSymbol(undefined, spot), false)
+  // Perps keep the ASCII rule only.
+  assert.equal(isAsterStreamSymbol('BTCUSDT', ExchangeEnum.asterUsdm), true)
+  assert.equal(isAsterStreamSymbol('A_B', ExchangeEnum.asterUsdm), true)
+  assert.equal(isAsterStreamSymbol('龙虾USDT', ExchangeEnum.asterUsdm), false)
 })
 
-test('captured spot ticker frame → trade@{symbol}@aster; prediction markets dropped', async () => {
+test('captured spot ticker frame → trade@{symbol}@aster; EVENT4_ and _UP_DOWN_ symbols dropped', async () => {
   const { self, published } = fakeConnector()
   const frame = [
     ...market.ticker,
     { ...market.ticker[0], s: 'BTC_UP_DOWN_15M_1797277500_NUSDT' },
+    { ...market.ticker[0], s: 'EVENT4_ARG_WIN_Y' },
   ]
   self.onTickerFrame(frame, ExchangeEnum.aster)
   await new Promise((r) => setImmediate(r))
@@ -183,7 +193,9 @@ test('captured spot ticker frame → trade@{symbol}@aster; prediction markets dr
   assert.equal(aster.price, Number(market.ticker[0].c))
   assert.ok(self.mainData.aster.lastData > 0, 'spot liveness recorded')
   assert.equal(self.mainData.asterUsdm.lastData, 0, 'perps untouched')
-  assert.equal(asterTickersFromFrame(frame).length, 2)
+  assert.equal(asterTickersFromFrame(frame, ExchangeEnum.aster).length, 2)
+  // The same frame on the perps leg keeps underscore symbols (ASCII rule only).
+  assert.equal(asterTickersFromFrame(frame, ExchangeEnum.asterUsdm).length, 4)
 })
 
 test('captured closed spot kline → ASTERUSDT@aster@1mCandle; open kline is liveness only', () => {
@@ -223,7 +235,13 @@ test('captured closed spot kline → ASTERUSDT@aster@1mCandle; open kline is liv
 
   const upDown = JSON.parse(JSON.stringify(market.klineClosed))
   upDown.data.s = upDown.data.k.s = 'BTC_UP_DOWN_5M_1797277500_NUSDT'
-  assert.equal(asterKlineFromFrame(upDown), null)
+  assert.equal(asterKlineFromFrame(upDown, ExchangeEnum.aster), null)
+  const event = JSON.parse(JSON.stringify(market.klineClosed))
+  event.data.s = event.data.k.s = 'EVENT4_ARG_WIN_N'
+  const before = published.length
+  self.onCandleFrame(event, ExchangeEnum.aster)
+  assert.equal(published.length, before, 'no EVENT4_ candle published')
+  assert.equal(asterKlineFromFrame(event, ExchangeEnum.aster), null)
 })
 
 test('candle subscriptions: spot and perps keep separate sets; paper maps to real', () => {
@@ -235,6 +253,7 @@ test('candle subscriptions: spot and perps keep separate sets; paper maps to rea
   sub('ASTERUSDT', ExchangeEnum.paperAster)
   sub('ASTERUSDT', ExchangeEnum.aster) // duplicate
   sub('BTC_UP_DOWN_15M_1797277500_NUSDT', ExchangeEnum.aster)
+  sub('EVENT4_ARG_WIN_Y', ExchangeEnum.paperAster)
   sub('BTCUSDT', ExchangeEnum.asterUsdm)
   sub('BTCUSDT', ExchangeEnum.binance)
   assert.deepEqual(
