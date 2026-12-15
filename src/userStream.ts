@@ -713,7 +713,7 @@ export type PaperBalance = {
 
 let HYPERLIQUID_USER_CAP = 10
 
-const hyperliquidExpirableMap = new ExpirableMap<string, hl.Fill[]>(
+export const hyperliquidExpirableMap = new ExpirableMap<string, hl.Fill[]>(
   5 * 60 * 60 * 1000,
   true,
 )
@@ -838,6 +838,24 @@ const hyperliquidCancelReason = (status: string): { cancelReason?: string } =>
   status && !['open', 'filled', 'canceled'].includes(status)
     ? { cancelReason: status }
     : {}
+
+/**
+ * Whether `executed` falls short of the order's `origSz` by more than
+ * rounding: the same tolerance spec 020 uses to decide a history is short.
+ */
+const hlFillsShortOfOrder = (
+  order: hl.OrderStatus<hl.Order>,
+  executed: number,
+): boolean => {
+  const origSz = +order.order.origSz
+  return executed < origSz - Math.max(origSz * 1e-9, 1e-12)
+}
+
+/** Fills of `a` plus those of `b` not already in it, by `tid`. */
+const mergeHlFills = (a: hl.Fill[], b: hl.Fill[]): hl.Fill[] => {
+  const seen = new Set(a.map((f) => f.tid))
+  return [...a, ...b.filter((f) => !seen.has(f.tid))]
+}
 
 const LAST_STREM_EVENT_TIME_KEY = 'stream:lastEventTime'
 
@@ -1019,8 +1037,10 @@ class UserConnector {
   /** Retry budget for a failed cancel fill-history lookup (spec 020 §4.3). */
   private hlHistoryRetries = HL_FILL_HISTORY_RETRIES
   private hlHistoryRetryDelayMs = HL_FILL_HISTORY_RETRY_DELAY_MS
-  /** Cloids whose cancel report is waiting on a fill-history retry. */
+  /** Cloids whose cancel or short-`filled` report is waiting on a fill-history check. */
   private hlHistoryDeferred = new Set<string>()
+  /** How long a short `filled` update waits for late `userFills` (spec 035 §4.2). */
+  private hlShortFillGraceMs = HL_FILL_PARK_GRACE_MS
   private hlFillParkResolver = new HyperliquidFillParkResolver<
     hl.OrderStatus<hl.Order>,
     hl.Fill,
@@ -1037,6 +1057,10 @@ class UserConnector {
     restRetryDelayMs: HL_FILL_REST_RETRY_DELAY_MS,
     buildEvent: (order, fills) =>
       this.buildHyperliquidExecutionReport(order, fills),
+    // Fills that arrived in the grace window may not add up to the order
+    // (spec 035 §4.5): settled the same way as an unparked update.
+    emitBuffered: (entry, fills) =>
+      this.hlEmitFilled(entry.order, fills, entry.roomId, entry.user),
     buildEventFromCommonOrder: (order, commonOrder) =>
       this.buildHyperliquidExecutionReportFromCommonOrder(order, commonOrder),
     emit: (roomId, event) => this.userStreamEvent(roomId, event),
@@ -5002,9 +5026,14 @@ class UserConnector {
     const feeAsset = get
       ? aliasHyperliquidToken(get[get.length - 1].feeToken)
       : undefined
+    // A `filled` update is booked at `origSz`: its fills may still be in
+    // flight on the other channel. Only fills read from HL's history (spec
+    // 035) may book less, since the venue can cut a resting order's size and
+    // then call it `filled`. Never more than `origSz`, and rounding snaps to it.
     if (
       isFilled &&
-      (filledSize < +order.order.origSz || filledSize > +order.order.origSz)
+      filledSize !== +order.order.origSz &&
+      !(fromHistory && get && hlFillsShortOfOrder(order, filledSize))
     ) {
       filledSize = +order.order.origSz
       quote = +price * filledSize
@@ -5137,6 +5166,10 @@ class UserConnector {
       const cloid = `${order.order.cloid}`
       const isFilled = order.status === 'filled'
       const buffered = hyperliquidExpirableMap.get(cloid)
+      if (isFilled && this.hlHistoryDeferred.has(cloid)) {
+        // A replay of a `filled` update whose check is pending (spec 035 §4.6).
+        continue
+      }
       if (isFilled && !(buffered && buffered.length)) {
         this.hlFillParkResolver.park({
           cloid,
@@ -5174,12 +5207,109 @@ class UserConnector {
         void this.hlRetryOrderFillHistory(order, ctx.roomId, ctx.user)
         continue
       }
+      if (
+        isFilled &&
+        buffered &&
+        hlFillsShortOfOrder(
+          order,
+          buffered.reduce((a, f) => a + +f.sz, 0),
+        )
+      ) {
+        // The fills seen do not add up to the order: settled off-batch from
+        // late fills or HL's fill history (spec 035).
+        void this.hlEmitFilled(order, buffered, ctx.roomId, ctx.user)
+        continue
+      }
       out.push(this.buildHyperliquidExecutionReport(order, buffered ?? []))
       if (isFilled && buffered && buffered.length) {
         hyperliquidExpirableMap.delete(cloid)
       }
     }
     return out
+  }
+
+  /**
+   * Report a `filled` update from the fills seen for it. When they add up to
+   * `origSz` that is the report. When they fall short, HL either cut the
+   * order's size without trading it or the rest of the fills are still in
+   * flight; a grace window for late fills and then HL's fill history decide
+   * which. Only a history that covers the order's life may book less than
+   * `origSz`; anything inconclusive keeps the pre-035 report (spec 035).
+   */
+  private async hlEmitFilled(
+    order: hl.OrderStatus<hl.Order>,
+    fills: hl.Fill[],
+    roomId: string,
+    user: string,
+  ): Promise<void> {
+    const sum = (f: hl.Fill[]) => f.reduce((a, c) => a + +c.sz, 0)
+    if (!hlFillsShortOfOrder(order, sum(fills))) {
+      this.userStreamEvent(
+        roomId,
+        this.buildHyperliquidExecutionReport(order, fills),
+      )
+      return
+    }
+    const cloid = `${order.order.cloid}`
+    if (this.hlHistoryDeferred.has(cloid)) {
+      return
+    }
+    this.hlHistoryDeferred.add(cloid)
+    try {
+      if (this.hlShortFillGraceMs > 0) {
+        await sleep(this.hlShortFillGraceMs)
+      }
+      let known = mergeHlFills(fills, hyperliquidExpirableMap.get(cloid) ?? [])
+      hyperliquidExpirableMap.delete(cloid)
+      if (!hlFillsShortOfOrder(order, sum(known))) {
+        this.userStreamEvent(
+          roomId,
+          this.buildHyperliquidExecutionReport(order, known),
+        )
+        return
+      }
+      const attempts = 1 + this.hlHistoryRetries
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        if (attempt > 1) {
+          await sleep(this.hlHistoryRetryDelayMs * 2 ** (attempt - 2))
+        }
+        const history = await this.hlOrderFillHistory(order, user, attempt)
+        if (!history) {
+          continue
+        }
+        known = mergeHlFills(known, history.fills)
+        if (history.covered) {
+          if (hlFillsShortOfOrder(order, sum(known))) {
+            this.logger(
+              `[hl-history] cloid ${cloid} (oid ${order.order.oid}) closed as filled with ${sum(known)} of ${order.order.origSz} traded; reporting the traded size`,
+            )
+          }
+          this.userStreamEvent(
+            roomId,
+            this.buildHyperliquidExecutionReport(order, known, true),
+          )
+          return
+        }
+        logger.warn(
+          `[hl-history] fill history for cloid ${cloid} (oid ${order.order.oid}, ${order.status}) does not reach back to its placement at ${order.order.timestamp}; reporting origSz as executed`,
+        )
+        this.userStreamEvent(
+          roomId,
+          this.buildHyperliquidExecutionReport(order, known),
+        )
+        return
+      }
+      this.logger(
+        `[hl-history] fill history unavailable for cloid ${cloid} (oid ${order.order.oid}, ${order.status}) after ${attempts} attempts; reporting origSz as executed`,
+        true,
+      )
+      this.userStreamEvent(
+        roomId,
+        this.buildHyperliquidExecutionReport(order, known),
+      )
+    } finally {
+      this.hlHistoryDeferred.delete(cloid)
+    }
   }
 
   /** One `userFillsByTime` page for an HL account (stubbed in tests). */

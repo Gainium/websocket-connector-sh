@@ -106,6 +106,11 @@ export interface HyperliquidFillParkOptions<TOrder, TFill, TEvent> {
   buildEventFromCommonOrder: (order: TOrder, commonOrder: CommonOrder) => TEvent
   /** Relay a resolved event to the user-stream. */
   emit: (roomId: string, event: TEvent) => void
+  /**
+   * Optional: relay an order resolved from buffered fills yourself, instead
+   * of `emit(roomId, buildEvent(order, fills))` (spec 035 §4.5).
+   */
+  emitBuffered?: (entry: ParkInput<TOrder>, fills: TFill[]) => void
   /** Structured logging (msg, isError). */
   log: (msg: string, isError?: boolean) => void
   /** Injectable timer (tests). Defaults to `setTimeout`. */
@@ -294,7 +299,11 @@ export class HyperliquidFillParkResolver<TOrder, TFill, TEvent> {
     if (!buffered || !buffered.length) return false
     this.opts.clearBufferedFills(entry.cloid)
     this.finish(entry)
-    this.opts.emit(entry.roomId, this.opts.buildEvent(entry.order, buffered))
+    if (this.opts.emitBuffered) {
+      this.opts.emitBuffered(entry, buffered)
+    } else {
+      this.opts.emit(entry.roomId, this.opts.buildEvent(entry.order, buffered))
+    }
     this.opts.log(
       `[hl-park] resolved cloid ${entry.cloid} from buffer via ${trigger} (${buffered.length} fills)`,
     )
