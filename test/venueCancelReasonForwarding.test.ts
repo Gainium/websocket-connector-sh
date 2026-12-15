@@ -114,3 +114,64 @@ test('§2.3 nothing else in the report changes', () => {
     bybit({ cancelType: 'UNKNOWN' }).uniqueMessageId,
   )
 })
+
+// Hyperliquid (spec 027 §2.4, spec 034): the order status itself is the reason. Anything
+// other than open / filled / a plain `canceled` (reduceOnlyCanceled,
+// marginCanceled, selfTradeCanceled, …) is forwarded verbatim.
+const hlOrder = (status: string) => ({
+  order: {
+    coin: 'BTC',
+    side: 'A',
+    limitPx: '61000',
+    sz: '0.001',
+    oid: 1,
+    timestamp: 1000,
+    origSz: '0.001',
+    cloid: '0xc1',
+    reduceOnly: true,
+  },
+  status,
+  statusTimestamp: 2000,
+})
+
+const hl = (status: string) =>
+  connector().buildHyperliquidExecutionReport(hlOrder(status), [])
+
+const hlCommon = (status: string, commonStatus: string) =>
+  connector().buildHyperliquidExecutionReportFromCommonOrder(hlOrder(status), {
+    status: commonStatus,
+    price: '61000',
+    executedQty: '0',
+    cummulativeQuoteQty: '0',
+  })
+
+test('§2.4 Hyperliquid named cancel status is forwarded as cancelReason', () => {
+  for (const s of [
+    'reduceOnlyCanceled',
+    'marginCanceled',
+    'selfTradeCanceled',
+    'openInterestCapCanceled',
+    'rejected',
+  ]) {
+    const r = hl(s)
+    assert.equal(r.orderStatus, 'CANCELED')
+    assert.equal(r.cancelReason, s)
+    assert.equal(hlCommon(s, 'CANCELED').cancelReason, s)
+  }
+})
+
+test('§2.4 Hyperliquid open / filled / plain canceled carry no cancelReason', () => {
+  for (const s of ['open', 'filled', 'canceled']) {
+    assert.equal('cancelReason' in hl(s), false, s)
+  }
+  assert.equal('cancelReason' in hlCommon('filled', 'FILLED'), false)
+  assert.equal('cancelReason' in hlCommon('canceled', 'CANCELED'), false)
+})
+
+test('§2.4 Hyperliquid: nothing else in the report changes', () => {
+  const strip = (r: Record<string, unknown>) => {
+    const { cancelReason: _c, uniqueMessageId: _u, ...rest } = r
+    return rest
+  }
+  assert.deepEqual(strip(hl('reduceOnlyCanceled')), strip(hl('canceled')))
+})

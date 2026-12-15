@@ -334,7 +334,8 @@ export interface ExecutionReport {
   feePaidUsd?: string
   /**
    * The venue's own reason for cancelling the order, verbatim (Bybit v5
-   * `cancelType`, Bitget v2 futures `cancelReason`). Absent when the venue
+   * `cancelType`, Bitget v2 futures `cancelReason`, Hyperliquid's order
+   * status such as `reduceOnlyCanceled`). Absent when the venue
    * gives none. Consumers only log it — it changes no order handling.
    */
   cancelReason?: string
@@ -826,6 +827,17 @@ const HL_FILL_HISTORY_SLACK_MS = 5000
 const HL_FILL_HISTORY_RETRIES = Number(process.env.HL_FILL_HISTORY_RETRIES) || 3
 const HL_FILL_HISTORY_RETRY_DELAY_MS =
   Number(process.env.HL_FILL_HISTORY_RETRY_DELAY_MS) || 4000
+
+/**
+ * Hyperliquid's order status names why the venue ended the order
+ * (`reduceOnlyCanceled`, `marginCanceled`, `selfTradeCanceled`, …). Every one
+ * of them reaches main-app as CANCELED, so the status itself is forwarded as
+ * `cancelReason`. Open, filled and a plain user `canceled` carry none.
+ */
+const hyperliquidCancelReason = (status: string): { cancelReason?: string } =>
+  status && !['open', 'filled', 'canceled'].includes(status)
+    ? { cancelReason: status }
+    : {}
 
 const LAST_STREM_EVENT_TIME_KEY = 'stream:lastEventTime'
 
@@ -5024,6 +5036,7 @@ class UserConnector {
       liquidation: false,
       feePaid,
       feeAsset,
+      ...hyperliquidCancelReason(order.status),
     }
   }
 
@@ -5049,6 +5062,9 @@ class UserConnector {
       totalTradeQuantity: `${commonOrder.executedQty}`,
       uniqueMessageId: `executionReport${JSON.stringify(order)},fills:${JSON.stringify(commonOrder)}`,
       liquidation: false,
+      ...(commonOrder.status === 'CANCELED'
+        ? hyperliquidCancelReason(order.status)
+        : {}),
     }
   }
 
