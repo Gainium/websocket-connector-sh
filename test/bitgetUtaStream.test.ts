@@ -201,6 +201,90 @@ test('UTA account push: without an account total the coin figures stand', () => 
   assert.equal(msg.balances[0].locked, '0.3')
 })
 
+// Spec 037. On spot the venue takes order-held funds out of `balance` and
+// reports them per coin in `locked`; a push may carry only the coin that moved.
+const USDT = {
+  coin: 'USDT',
+  balance: '100',
+  available: '100',
+  locked: '50',
+  usdValue: '100',
+}
+const ETH = {
+  coin: 'ETH',
+  balance: '0.5',
+  available: '0.5',
+  locked: '0',
+  usdValue: '1000',
+}
+const push = (
+  provider: ExchangeEnum,
+  coin: Record<string, string>[],
+  held?: Set<string>,
+) =>
+  connector()
+    .prepareBitgetUtaOutboundAccountInfo(
+      [{ totalEquity: '5000', unrealisedPnL: '0', coin }],
+      1740546523244,
+      'u1',
+      provider,
+      held,
+    )
+    .balances.map((b: any) => [b.asset, +b.free, +b.locked])
+
+test('UTA account push: spot funds held by resting orders are locked', () => {
+  assert.deepEqual(push(ExchangeEnum.bitget, [USDT, ETH], new Set()), [
+    ['USDT', 100, 50],
+    ['ETH', 0.5, 0],
+  ])
+})
+
+test('UTA account push: a one-coin spot push does not lock the rest of the wallet', () => {
+  const held = new Set<string>()
+  push(ExchangeEnum.bitget, [USDT, ETH], held)
+  assert.deepEqual(push(ExchangeEnum.bitget, [ETH], held), [['ETH', 0.5, 0]])
+  assert.deepEqual(push(ExchangeEnum.bitget, [USDT], held), [['USDT', 100, 50]])
+})
+
+test("UTA account push: a spot push does not credit one coin with another coin's hold", () => {
+  const usdt = { ...USDT, balance: '0', available: '0', usdValue: '0' }
+  assert.deepEqual(push(ExchangeEnum.bitget, [ETH, usdt], new Set()), [
+    ['ETH', 0.5, 0],
+    ['USDT', 0, 50],
+  ])
+})
+
+test('UTA account push: a partial futures push does not use the account total', () => {
+  for (const provider of [ExchangeEnum.bitgetUsdm, ExchangeEnum.bitgetCoinm]) {
+    const held = new Set<string>()
+    push(provider, [USDT, ETH], held)
+    assert.deepEqual(push(provider, [USDT], held), [['USDT', 100, 0]])
+  }
+})
+
+test('UTA account push: a wallet of one coin keeps its total on every push', () => {
+  const held = new Set<string>()
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(push(ExchangeEnum.bitgetCoinm, [USDT], held), [
+      ['USDT', 100, 4900],
+    ])
+  }
+})
+
+test('UTA account push: a coin reported empty no longer makes pushes partial', () => {
+  const held = new Set<string>()
+  push(ExchangeEnum.bitgetCoinm, [USDT, ETH], held)
+  const sold = { ...ETH, balance: '0', available: '0', usdValue: '0' }
+  assert.deepEqual(push(ExchangeEnum.bitgetCoinm, [USDT, sold], held)[0], [
+    'USDT',
+    100,
+    4900,
+  ])
+  assert.deepEqual(push(ExchangeEnum.bitgetCoinm, [USDT], held), [
+    ['USDT', 100, 4900],
+  ])
+})
+
 test('account mode: unified/hybrid/upgrading are UTA, switching is classic', () => {
   assert.equal(bitgetAccountModeFromSettings({ accountMode: 'unified' }), 'uta')
   assert.equal(bitgetAccountModeFromSettings({ accountMode: 'hybrid' }), 'uta')

@@ -3454,6 +3454,10 @@ class UserConnector {
             this.logger(
               `${id} ${userId} Bitget Unified Trading Account, using the v3 private stream ${api.provider}`,
             )
+            // Coins the account is known to hold, to tell a partial push; the
+            // first push after a (re)subscribe carries the whole wallet.
+            const heldCoins = new Set<string>()
+            events.on('reconnect', () => heldCoins.clear())
             client.subscribeTopic('order')
             await sleep(100)
             client.subscribeTopic('account')
@@ -3481,6 +3485,7 @@ class UserConnector {
                       msg.ts,
                       uuid || userId,
                       api.provider,
+                      heldCoins,
                     )
                   if (convertedMessage) {
                     this.userStreamEvent(id, convertedMessage)
@@ -5633,8 +5638,21 @@ class UserConnector {
     time: number,
     userId: string,
     provider: ExchangeEnum,
+    heldCoins = new Set<string>(),
   ): OutboundAccountPosition | undefined {
     const coins = (msg ?? []).flatMap((m) => m.coin ?? [])
+    const spot = provider === ExchangeEnum.bitget
+    // A push may carry only the coins that moved, but its `totalEquity` always
+    // covers the wallet: measured against a partial push, every other coin
+    // would read as funds held in this one (spec 037).
+    const partial = [...heldCoins].some((h) => !coins.some((c) => c.coin === h))
+    coins.forEach((c) => {
+      if (+c.balance > 0 || +(c.locked ?? 0) > 0) {
+        heldCoins.add(c.coin)
+      } else {
+        heldCoins.delete(c.coin)
+      }
+    })
     // `free + locked` is the coin's total; whatever is not available is
     // held by open orders or position margin. The per-coin figures leave out
     // what resting orders and positions hold (`balance` and `equity` both
@@ -5642,9 +5660,11 @@ class UserConnector {
     // open P&L, over the coins' `usdValue` is held funds. They go to the one
     // coin that can hold them, at its own price; with several candidates the
     // coin figures stand (exchange-connector-sh spec 030, same as REST).
+    // Spot reports order-held funds per coin in `locked`, so it uses that, and
+    // gets no credit when another coin reports a hold (its spec 074).
     const kept = coins.filter(
       (c) =>
-        provider === ExchangeEnum.bitget ||
+        spot ||
         // Inverse contracts are margined in the coin they are written on,
         // a different coin per pair.
         provider === ExchangeEnum.bitgetCoinm ||
@@ -5658,16 +5678,23 @@ class UserConnector {
       -coins.reduce((sum, c) => sum + (+(c.usdValue ?? 0) || 0), 0),
     )
     // `totalEquity` is rounded to cents; below that it is rounding, not funds.
-    const holder = heldUsd > 0.01 && priced.length === 1 ? priced[0] : null
+    const holder =
+      heldUsd > 0.01 &&
+      priced.length === 1 &&
+      !partial &&
+      !(spot && coins.some((c) => c !== priced[0] && +(c.locked ?? 0) > 0))
+        ? priced[0]
+        : null
     const balances = kept.map((c) => {
       const held =
         c === holder ? (heldUsd * +c.balance) / +(c.usdValue ?? 0) : 0
       const balance = (+c.balance || 0) + held
       const free = Math.min(Math.max(+c.available || 0, 0), balance)
+      const locked = Math.max(balance - free, spot ? +(c.locked ?? 0) || 0 : 0)
       return {
         asset: c.coin,
         free: `${free}`,
-        locked: `${balance - free}`,
+        locked: `${locked}`,
       }
     })
     if (!balances.length) {
