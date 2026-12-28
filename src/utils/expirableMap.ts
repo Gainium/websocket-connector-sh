@@ -1,5 +1,6 @@
 export default class ExpirableMap<K, V> extends Map<K, V> {
   private timer: NodeJS.Timeout | null = null
+  private keyTimers = new Map<K, NodeJS.Timeout>()
   constructor(
     private expiresAfter: number,
     private updateTimer = false,
@@ -24,9 +25,24 @@ export default class ExpirableMap<K, V> extends Map<K, V> {
       // there is nothing left to do (and hangs `npm test`).
       this.timer.unref?.()
     }
-    setTimeout(() => {
+    // One timer per key: a repeat `set` restarts it, so an entry lives for the
+    // full time after it was last set (spec 038 §4.1).
+    clearTimeout(this.keyTimers.get(key))
+    const keyTimer = setTimeout(() => {
       this.delete(key)
-    }, this.expiresAfter).unref?.()
+    }, this.expiresAfter)
+    keyTimer.unref?.()
+    this.keyTimers.set(key, keyTimer)
     return super.set(key, value)
+  }
+  override delete(key: K): boolean {
+    clearTimeout(this.keyTimers.get(key))
+    this.keyTimers.delete(key)
+    return super.delete(key)
+  }
+  override clear(): void {
+    this.keyTimers.forEach((t) => clearTimeout(t))
+    this.keyTimers.clear()
+    super.clear()
   }
 }
