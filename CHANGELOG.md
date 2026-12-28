@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.5] - 2026-12-28
+
+### Fixed
+
+- Kraken spot: the pair of an order that rested for more than a day was forgotten 24 hours after its first report, even when later reports named it again, so its closing report went out without a pair. The time now restarts with each report.
+
 ## [1.17.4] - 2026-12-26
 
 ### Fixed
