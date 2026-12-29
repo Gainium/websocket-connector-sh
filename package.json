@@ -43,7 +43,7 @@
     "@noble/secp256k1": "^2.3.0",
     "@siebly/kraken-api": "^1.0.4",
     "amqplib": "^0.10.8",
-    "axios": "^1.20.0",
+    "axios": "^1.22.0",
     "binance": "^3.1.9",
     "bitget-api": "^2.3.6",
     "bybit-api": "4.1.17",
@@ -57,7 +57,7 @@
     "ws": "^8.23.0"
   },
   "overrides": {
-    "axios": "^1.20.0",
+    "axios": "^1.22.0",
     "ws": "^8.23.0",
     "fast-uri": "^3.1.9",
     "qs": "^6.15.3",
