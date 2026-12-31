@@ -3,6 +3,7 @@ import { ExchangeEnum } from '../utils/common'
 import RedisClient, { RedisWrapper } from '../utils/redis'
 import logger from '../utils/logger'
 import { stallCounter } from './stallEscalation'
+import { tickerBacklog } from './tickerBacklog'
 
 import type {
   Ticker,
@@ -15,6 +16,31 @@ import type {
 const priceRole = process.env.PRICEROLE
 const tradeTimeout = +(process.env.TRADESTIMEOUT || '0') || 0
 const marketPriceTimeout = 3 * 60 * 1000
+
+/** The `trade@` payload; `eventTime` is when the ticker reached this worker. */
+const tickerMessage = (
+  trade: Ticker,
+  exchange: ExchangeEnum,
+  eventTime: number,
+) => {
+  const price = +trade.curDayClose
+  const volume = +trade.volume
+  const bestAskQnt = +trade.bestAskQnt
+  const bestBidQnt = +trade.bestBidQnt
+  return JSON.stringify({
+    symbol: trade.symbol,
+    time: +trade.eventTime,
+    price,
+    volume,
+    bestAsk: price,
+    bestBid: price,
+    bestAskQnt,
+    bestBidQnt,
+    uniqueMessageId: `${trade.symbol}@${trade.eventTime}@${exchange}${price}${volume}${price}${price}${bestAskQnt}${bestBidQnt}`,
+    eventTime,
+    exchange,
+  })
+}
 
 class CommonConnector {
   mainData: {
@@ -139,25 +165,15 @@ class CommonConnector {
         await new Promise<void>((resolve) => setImmediate(resolve))
       }
       sinceYield++
-      const symbol = trade.symbol as string
-      const data = {
-        symbol,
-        time: +trade.eventTime,
-        price: +trade.curDayClose,
-        volume: +trade.volume,
-        bestAsk: +trade.curDayClose,
-        bestBid: +trade.curDayClose,
-        bestAskQnt: +trade.bestAskQnt,
-        bestBidQnt: +trade.bestBidQnt,
-        uniqueMessageId: `${symbol}@${trade.eventTime}@${exchange}`,
-        eventTime: +new Date(),
+      if (this.redis) {
+        const eventTime = +new Date()
+        tickerBacklog.publish(
+          this.redis,
+          `trade@${trade.symbol}@${exchange}`,
+          () => tickerMessage(trade, exchange, eventTime),
+          exchange,
+        )
       }
-      data.uniqueMessageId = `${data.uniqueMessageId}${data.price}${data.volume}${data.bestAsk}${data.bestBid}${data.bestAskQnt}${data.bestBidQnt}`
-
-      this.redis?.publish(
-        `trade@${symbol}@${exchange}`,
-        JSON.stringify({ ...data, exchange }),
-      )
     }
   }
 
