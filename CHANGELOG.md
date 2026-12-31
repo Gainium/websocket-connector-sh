@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.7] - 2026-12-31
+
+### Fixed
+
+- Price worker: when the worker is short of CPU or Redis is slow, waiting tickers no longer pile up until prices are minutes old and the worker runs out of memory. Above a fixed limit only the newest price of each symbol is kept, and it is sent as soon as there is room.
+
 ## [1.17.6] - 2026-12-29
 
 ### Security
