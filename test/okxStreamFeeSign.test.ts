@@ -107,6 +107,47 @@ test('033 §1.3 a settled zero is a free fill; an unsettled zero is nothing', ()
   assert.equal(blank.feePaid, undefined)
 })
 
+test('040 §1.1 a zero fee and a zero rebate in two coins is a free fill, in the fee coin', () => {
+  const uc = connector()
+  // Buy: fee in the coin bought, rebate in the coin paid. Sell: the reverse.
+  for (const [side, feeCcy, rebateCcy] of [
+    ['buy', 'BTC', 'USDT'],
+    ['sell', 'USDT', 'BTC'],
+  ]) {
+    const [r] = uc.prepareOkxOrderMsg(
+      okxOrder('0', feeCcy, { side, rebate: '0', rebateCcy }),
+      'SPOT',
+    )
+    assert.equal(r.feePaid, '0', side)
+    assert.equal(r.feeAsset, feeCcy, side)
+    assert.equal(r.feeBreakdown, undefined, side)
+  }
+})
+
+test('040 §1.2 a zero fee next to a real rebate in another coin books the rebate', () => {
+  const [r] = connector().prepareOkxOrderMsg(
+    okxOrder('0', 'BTC', { rebate: '0.004', rebateCcy: 'USDT' }),
+    'SPOT',
+  )
+  assert.equal(r.feePaid, '-0.004')
+  assert.equal(r.feeAsset, 'USDT')
+})
+
+test('040 §1.3 an unfilled order, a blank or a coinless zero still reports nothing', () => {
+  const uc = connector()
+  const cases: Record<string, string>[] = [
+    { state: 'live', rebate: '0', rebateCcy: 'USDT' },
+    { state: 'partially_filled', rebate: '0', rebateCcy: 'USDT' },
+    { fee: '', rebate: '', rebateCcy: 'USDT' },
+    { feeCcy: '', rebate: '0', rebateCcy: '' },
+  ]
+  for (const over of cases) {
+    const [r] = uc.prepareOkxOrderMsg(okxOrder('0', 'BTC', over), 'SPOT')
+    assert.equal(r.feePaid, undefined, JSON.stringify(over))
+    assert.equal(r.feeAsset, undefined, JSON.stringify(over))
+  }
+})
+
 const mainAppCore = [
   process.env.MAIN_APP_CORE,
   path.resolve(__dirname, '../../../main-app/core'),
@@ -148,5 +189,31 @@ test(
       ...streamFeeFields(r),
     }
     assert.deepEqual(observedFeeSplit(order), { base: 0, quote: -0.004 })
+  },
+)
+
+test(
+  '040 §1.1 main-app books the two-coin zero as a free fill, not an estimate',
+  { skip },
+  async () => {
+    const { streamFeeFields, observedFeeSplit } = await import(
+      path.join(mainAppCore as string, 'src/bot/orderFee.ts')
+    )
+    for (const [side, feeCcy, rebateCcy] of [
+      ['buy', 'BTC', 'USDT'],
+      ['sell', 'USDT', 'BTC'],
+    ]) {
+      const [r] = connector().prepareOkxOrderMsg(
+        okxOrder('0', feeCcy, { side, rebate: '0', rebateCcy }),
+        'SPOT',
+      )
+      const order = {
+        exchange: 'okx',
+        baseAsset: 'BTC',
+        quoteAsset: 'USDT',
+        ...streamFeeFields(r),
+      }
+      assert.deepEqual(observedFeeSplit(order), { base: 0, quote: 0 }, side)
+    }
   },
 )

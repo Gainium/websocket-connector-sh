@@ -54,7 +54,9 @@ export type StreamFeeFields = {
  * currency are netted (OKX's charge `fee` and its separate spot `rebate`).
  * A currency that nets to zero carries nothing; if every line does, the order
  * reports `feePaid: "0"` only when `zeroIsReported` (the venue settled the fill
- * and says it was free). Lines in different currencies are kept apart in
+ * and says it was free), in the first line's currency: OKX spot states a zero
+ * fee and a zero rebate in two coins, and main-app cannot book a zero without
+ * one (spec 040). Lines in different currencies are kept apart in
  * `feeBreakdown` with no `feePaid`, so a reader of `feePaid` alone cannot
  * mistake one leg for the whole cost.
  */
@@ -74,7 +76,7 @@ export function netFeeLines(
   }
   const legs = [...byAsset.entries()].filter(([, amount]) => amount !== 0)
   if (legs.length === 0) {
-    return zeroIsReported && byAsset.size === 1
+    return zeroIsReported && byAsset.size > 0
       ? { feePaid: '0', feeAsset: [...byAsset.keys()][0] }
       : {}
   }
